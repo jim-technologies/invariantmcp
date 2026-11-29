@@ -8,19 +8,21 @@ generate: ## Regenerate protobuf code and descriptor.binpb from proto/
 descriptor: ## Rebuild descriptor.binpb only (no code generation)
 	cd proto && buf build -o ../descriptor.binpb
 
-# The gate. `make validate` is the one gate verb in every public repository in
-# this organisation; here it routes to `lint` and `test`, this repo's full gate.
 .PHONY: validate-everyday validate-full
 validate: ## Run the everyday gate.
 	@scripts/check-everyday-gate "$(MAKE_COMMAND)"
+	@scripts/check-everyday-gate-test "$(MAKE_COMMAND)"
 	$(MAKE) validate-everyday
 
 validate-everyday: lint test-cached verify-generate
 
-.PHONY: test-cached release-check
+.PHONY: test-cached release-check release
 validate-full: lint test verify-generate ## Run the offline gate with uncached Go tests.
 
-release-check: validate-full ## Run the required checks before creating a release tag.
+release-check: validate-full
+
+release: release-check ## Create and push the annotated vVERSION tag after the release guards.
+	scripts/release.sh
 
 audit: ## Check public surface, module integrity, vulnerabilities and secrets
 	scripts/audit

@@ -45,9 +45,12 @@ cd invariantmcp
 make build
 ```
 
-Releases are plain `vX.Y.Z` tags on the repository root; `VERSION` holds the
-current release and `CHANGELOG.md` lists what each one changed. Run
-`flox activate -- make release-check` before creating a release tag.
+Releases use annotated `vX.Y.Z` tags on the repository root; `VERSION` holds the
+current release and `CHANGELOG.md` lists what each one changed. Set `VERSION`
+and rename the unreleased changelog heading to `## vX.Y.Z` in the release
+commit. Once that commit is on `origin/main`, run
+`flox activate -- make release`. It runs `make validate-full` before creating
+and pushing the annotated tag.
 
 ## Usage
 

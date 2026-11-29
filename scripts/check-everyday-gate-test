@@ -1,0 +1,72 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Exercise the actual guard and dry-run Makefile in an isolated fixture.
+fixture=$(mktemp -d "${TMPDIR:-/tmp}/check-everyday-gate.XXXXXX")
+trap 'rm -rf "$fixture"' EXIT
+for path in Makefile scripts/check-everyday-gate .github/workflows/ci.yml; do
+  mkdir -p "$fixture/$(dirname "$path")"
+  cp -R "$path" "$fixture/$path"
+done
+cd "$fixture"
+
+failures=0
+check() {
+  local expected=$1 label=$2 output status=0 actual=pass
+  shift 2
+  output=$(scripts/check-everyday-gate "$@" 2>&1) || status=$?
+  case $status in
+    0) actual=pass ;;
+    1) actual=fail ;;
+    *) actual="error $status" ;;
+  esac
+  if [[ "$actual" != "$expected" ]]; then
+    printf 'FAIL %s: expected %s, got %s\n%s\n' "$label" "$expected" "$actual" "$output" >&2
+    failures=$((failures + 1))
+  else
+    printf 'PASS %s (%s)\n' "$label" "$actual"
+  fi
+}
+
+mutate() {
+  local expected=$1 label=$2 file=$3 before=$4 after=$5 original changed
+  shift 5
+  # Preserve the trailing newline while substituting the first literal match.
+  original=$(
+    cat "$file"
+    printf '.'
+  )
+  if [[ "$original" != *"$before"* || "$before" == "$after" ]]; then
+    printf 'Fixture did not change %s: %s\n' "$file" "$label" >&2
+    exit 1
+  fi
+  changed=${original/"$before"/"$after"}
+  printf '%s' "${changed%.}" >"$file"
+  check "$expected" "$label" "$@"
+  printf '%s' "${original%.}" >"$file"
+}
+
+check pass 'baseline' "$@"
+mutate fail 'everyday uses -count=1' Makefile \
+  '	go test -v ./...' \
+  '	go test -v -count=1 ./...' "$@"
+mutate fail 'everyday installs WebKit' Makefile \
+  'validate-everyday: lint test-cached verify-generate' \
+  $'validate-everyday: lint test-cached verify-generate\n\tpnpm exec playwright install chromium webkit' "$@"
+mutate fail 'full drops -count=1' Makefile \
+  '	go test -v -count=1 ./...' \
+  '	go test -v ./...' "$@"
+mutate fail 'release skips release-check' Makefile \
+  'release: release-check ##' \
+  'release: ##' "$@"
+mutate fail 'release drops full validation' Makefile \
+  'release-check: validate-full' \
+  'release-check: lint' "$@"
+mutate fail 'release uses everyday validation' Makefile \
+  'release-check: validate-full' \
+  'release-check: validate' "$@"
+mutate fail 'CI uses everyday validation' .github/workflows/ci.yml \
+  'run: flox activate -- make validate-full' \
+  'run: flox activate -- make validate' "$@"
+
+((failures == 0))

@@ -97,9 +97,8 @@ make serve-mcp   # Run as MCP server
 make serve-cli   # Run as CLI
 ```
 
-`make validate` is the gate — the one gate verb every public repository in this
-organisation shares. It runs `lint`, cached Go tests and the generation check.
-Public CI and the pre-tag `make release-check` use `make validate-full` to
+`make validate` is the everyday gate. It runs `lint`, cached Go tests and
+the generation check. Public CI and `make release` use `make validate-full` to
 rerun the Go tests. The narrower `lint` and `test` targets also work on their
 own. The shared verbs and the rules behind them are in
 [`MAKEFILE-CONTRACT.md`](MAKEFILE-CONTRACT.md).
