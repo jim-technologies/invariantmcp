@@ -28,7 +28,8 @@ validate-full: check-everyday-gate lint test verify-generate ## Run the offline 
 
 release-check: validate-full
 
-release: release-check ## Create and push the annotated vVERSION tag after the release guards.
+release: ## Create and push the annotated vVERSION tag after the release guards.
+	$(MAKE) release-check
 	scripts/release.sh
 
 audit: ## Check public surface, module integrity, vulnerabilities and secrets

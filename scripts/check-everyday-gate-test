@@ -91,9 +91,10 @@ mutate fail 'everyday installs WebKit' Makefile \
 mutate fail 'full drops -count=1' Makefile \
   '	go test -v -count=1 ./...' \
   '	go test -v ./...' "$@"
+# shellcheck disable=SC2016 # Match literal Make syntax.
 mutate fail 'release skips release-check' Makefile \
-  'release: release-check ##' \
-  'release: ##' "$@"
+  '	$(MAKE) release-check' \
+  '	@true' "$@"
 mutate fail 'release drops full validation' Makefile \
   'release-check: validate-full' \
   'release-check: lint' "$@"
@@ -106,7 +107,8 @@ mutate fail 'CI uses everyday validation' .github/workflows/ci.yml \
 
 # shellcheck disable=SC2016 # Match literal Makefile or workflow syntax.
 mutate fail 'release publishes before full validation' Makefile \
-  'release: release-check ## Create and push the annotated vVERSION tag after the release guards.
+  'release: ## Create and push the annotated vVERSION tag after the release guards.
+	$(MAKE) release-check
 	scripts/release.sh' \
   'release:
 	scripts/release.sh
@@ -344,5 +346,115 @@ release:' \
 prepub:
 	: release precondition
 release: prepub' "$@"
+
+# Round 6 regressions. Every recipe runs in the isolated fixture above.
+# shellcheck disable=SC2016 # Match literal Make syntax.
+mutate 'fail:recipe must not start with a Make expansion' 'B2 expanded prefix cannot ignore a full-test error' Makefile \
+  '	go test -v -count=1 ./...' \
+  '	$(empty)-go test -v -count=1 ./...' "$@"
+# shellcheck disable=SC2016 # Match literal Make syntax.
+mutate 'fail:recipe must not start with a Make expansion' 'B2 release prerequisite cannot force a recipe during planning' Makefile \
+  '
+release:' \
+  '
+probe-prefix:
+	$(empty)+touch publisher-ran
+
+release: probe-prefix' "$@"
+# shellcheck disable=SC2016 # Match literal Make syntax.
+mutate 'fail:recipe must not start with a Make expansion' 'B2 full prerequisite cannot force a recipe during planning' Makefile \
+  'validate-full: check-everyday-gate lint test verify-generate ## Run the offline gate with uncached Go tests.' \
+  'validate-full: check-everyday-gate probe-prefix lint test verify-generate ## Run the offline gate with uncached Go tests.
+probe-prefix:
+	$(empty)+touch publisher-ran' "$@"
+# shellcheck disable=SC2016 # Match literal Make syntax.
+mutate 'fail:multi-line define is not allowed' 'B2 multi-line variable cannot inject a recipe prefix' Makefile \
+  '	go test -v -count=1 ./...' \
+  '	@echo $(probe)
+	go test -v -count=1 ./...
+
+private define probe
+normal
++touch publisher-ran
+endef' "$@"
+# shellcheck disable=SC2016 # Match literal Make syntax.
+mutate 'fail:release prerequisites must be literal' 'S2 indented release rule is checked' Makefile \
+  'release: ##' \
+  ' release: $(empty) ##' "$@"
+# shellcheck disable=SC2016 # Match literal Make syntax.
+mutate 'fail:release rules must not contain Make conditionals' 'B3 release recipe must be unconditional' Makefile \
+  '	$(MAKE) release-check' \
+  'ifeq (enabled,enabled)
+	$(MAKE) release-check
+endif' "$@"
+# shellcheck disable=SC2016 # Match literal Make syntax.
+mutate 'fail:release prerequisites must be literal' 'B3 grouped release targets require literal prerequisites' Makefile \
+  'release: ## Create and push the annotated vVERSION tag after the release guards.
+	$(MAKE) release-check
+	scripts/release.sh' \
+  'release: ## Create and push the annotated vVERSION tag after the release guards.
+	$(MAKE) release-check
+	scripts/release.sh
+
+release-deps release: $(if $(filter command line,$(origin MAKE_COMMAND)),release-check)' "$@"
+mutate 'repin-fail:CI must propagate validation failures.' 'S1 re-pinned CI refuses quoted continue-on-error' .github/workflows/ci.yml \
+  '        run: flox activate -- make validate-full' \
+  '        "continue-on-error": true
+        run: flox activate -- make validate-full' "$@"
+mutate 'repin-fail:CI must propagate validation failures.' 'S1 re-pinned CI refuses explicit YAML keys' .github/workflows/ci.yml \
+  '        run: flox activate -- make validate-full' \
+  '        ? continue-on-error
+        : true
+        run: flox activate -- make validate-full' "$@"
+mutate 'repin-fail:CI must propagate validation failures.' 'S1 re-pinned CI refuses even an unrelated explicit key' .github/workflows/ci.yml \
+  '        run: flox activate -- make validate-full' \
+  '        ? name
+        : Fixture
+        run: flox activate -- make validate-full' "$@"
+mutate 'repin-fail:CI must propagate validation failures.' 'S1 re-pinned CI refuses escaped YAML keys' .github/workflows/ci.yml \
+  '        run: flox activate -- make validate-full' \
+  '        "continue-on-err\u006fr": true
+        run: flox activate -- make validate-full' "$@"
+mutate 'repin-fail:CI must propagate validation failures.' 'S1 re-pinned CI refuses continue-on-error on a job' .github/workflows/ci.yml \
+  '    runs-on: ubuntu-24.04' \
+  '    runs-on: ubuntu-24.04
+    continue-on-error: true' "$@"
+# shellcheck disable=SC2016 # Match literal GitHub Actions syntax.
+mutate 'repin-fail:CI must propagate validation failures.' 'S1 re-pinned CI refuses an expression-valued failure-masking key' .github/workflows/ci.yml \
+  '        run: flox activate -- make validate-full' \
+  '        continue-on-error: ${{ matrix.fixture }}
+        run: flox activate -- make validate-full' "$@"
+mutate 'repin-fail:CI must propagate validation failures.' 'S1 re-pinned CI refuses a failure-masking step key' .github/workflows/ci.yml \
+  '        run: flox activate -- make validate-full' \
+  '        run: flox activate -- make validate-full
+      - continue-on-error: true
+        run: echo fixture' "$@"
+mutate 'repin-fail:CI must run make validate-full' 'S1 re-pinned CI refuses a continuation of the full gate command' .github/workflows/ci.yml \
+  '        run: flox activate -- make validate-full' \
+  '        run: flox activate -- make validate-full
+          || true' "$@"
+mutate 'repin-fail:CI must run make validate-full' 'S2 re-pinned CI requires the full gate at the end of the run line' .github/workflows/ci.yml \
+  '        run: flox activate -- make validate-full' \
+  '        run: flox activate -- make validate-full || true' "$@"
+
+# shellcheck disable=SC2016 # Match literal Make syntax.
+mutate 'fail:release must run full validation before its publisher' 'B3 prerequisites alone cannot replace the validation recipe' Makefile \
+  'release: ## Create and push the annotated vVERSION tag after the release guards.
+	$(MAKE) release-check' \
+  'release: release-check' "$@"
+
+# shellcheck disable=SC2016 # Match literal Make syntax.
+mutate 'fail:release rules must not contain Make conditionals' 'B3 release rule cannot be enclosed in a conditional' Makefile \
+  'release: ## Create and push the annotated vVERSION tag after the release guards.
+	$(MAKE) release-check
+	scripts/release.sh' \
+  'probe-before-release:
+ifeq (enabled,enabled)
+release: ## Create and push the annotated vVERSION tag after the release guards.
+	$(MAKE) release-check
+	scripts/release.sh
+
+probe-empty:
+endif' "$@"
 
 ((failures == 0))

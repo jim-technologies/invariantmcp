@@ -7,6 +7,7 @@
   Verify release order, required CI steps and uncached Go test flags.
   Reject masked failures and narrowed full test runs, and pin the CI workflow.
   Pin the full validation and release plans and reject unsafe dry-run recipes and early publisher calls.
+  Keep plans stable, validate explicitly before publishing, and reject hidden Make prefixes and CI failure masking.
   Run full validation before publishing the Git tag through `make release`.
 
 ## v0.1.0 — 2026-10-11
