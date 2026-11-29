@@ -1,5 +1,7 @@
 285b8bdf3b296c822806e27f87b0287d4253c5e4f74c7e6b29e341143efca925  Makefile (validate-full)
 a7a0cc25c4bdf1798c774c18e2f3d96ddd2b066b477bc5cecd1089da3b984eb1  Makefile (release)
 a190768cb4bb7392d15b900091d35512a3c54ba6fc7cd098ad9d3675b01cf69c  .github/workflows/ci.yml
+6e6404765b8db580419247dbb65c97a95460ff3a21e7f24c7ad75ce6de83a39b  GNUmakefile (bytes)
+d246a089e8a30dec8303279aa1b94877e4b659dc0b9af13b6d36ff116cde3608  .flox/env.json (bytes)
 80c61e8c1e0477201bb855cda42bf207fb154b284078d13a6bcc24765c8f5462  .flox/env/manifest.toml (bytes)
 a02f855c9584b45cf2d9c33026d445f220b87fc56fe59d55227ede390a6309ca  Makefile (bytes)
