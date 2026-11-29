@@ -4,6 +4,7 @@
 
 - Cache Go tests in the everyday gate and rerun them in the release and CI gate.
   Check both gate modes with mutation-tested release and CI plan guards.
+  Verify release order, required CI steps and uncached Go test flags.
   Run full validation before publishing the Git tag through `make release`.
 
 ## v0.1.0 — 2026-10-11

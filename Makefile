@@ -10,9 +10,13 @@ descriptor: ## Rebuild descriptor.binpb only (no code generation)
 
 .PHONY: validate-everyday validate-full
 validate: ## Run the everyday gate.
+	$(MAKE) check-everyday-gate
+	$(MAKE) validate-everyday
+
+.PHONY: check-everyday-gate
+check-everyday-gate: ## Check validation direction and run the guard self-test.
 	@scripts/check-everyday-gate "$(MAKE_COMMAND)"
 	@scripts/check-everyday-gate-test "$(MAKE_COMMAND)"
-	$(MAKE) validate-everyday
 
 validate-everyday: lint test-cached verify-generate
 

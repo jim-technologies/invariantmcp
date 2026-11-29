@@ -69,4 +69,30 @@ mutate fail 'CI uses everyday validation' .github/workflows/ci.yml \
   'run: flox activate -- make validate-full' \
   'run: flox activate -- make validate' "$@"
 
+# shellcheck disable=SC2016 # Match literal Makefile or workflow syntax.
+mutate fail 'release publishes before full validation' Makefile \
+  'release: release-check ## Create and push the annotated vVERSION tag after the release guards.
+	scripts/release.sh' \
+  'release:
+	scripts/release.sh
+	$(MAKE) release-check' "$@"
+mutate fail 'CI adds an everyday gate step' .github/workflows/ci.yml \
+  '        run: flox activate -- make validate-full' \
+  '        run: flox activate -- make validate-full
+      - run: flox activate -- make validate-everyday' "$@"
+mutate fail 'CI ignores failed validation' .github/workflows/ci.yml \
+  '        run: flox activate -- make validate-full' \
+  '        continue-on-error: true
+        run: flox activate -- make validate-full' "$@"
+mutate fail 'CI skips validation conditionally' .github/workflows/ci.yml \
+  '        run: flox activate -- make validate-full' \
+  '        run: flox activate -- make validate-full
+        if: false' "$@"
+mutate fail 'everyday quotes the uncached GOFLAGS' Makefile \
+  'go test -v ./...' \
+  'GOFLAGS="-count=1" go test -v ./...' "$@"
+mutate pass 'full accepts a positive count of ten' Makefile \
+  'go test -v -count=1' \
+  'go test -v -count=10' "$@"
+
 ((failures == 0))
