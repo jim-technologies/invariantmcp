@@ -1,4 +1,8 @@
 .DEFAULT_GOAL := help
+
+# Prevent implicit remakes before validation can run.
+.SUFFIXES:
+Makefile: ;
 .PHONY: validate audit generate verify-generate descriptor serve-mcp serve-cli test clean lint public-surface fmt build help help-all
 
 generate: ## Regenerate protobuf code and descriptor.binpb from proto/
