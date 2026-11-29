@@ -8,6 +8,7 @@
   Reject masked failures and narrowed full test runs, and pin the CI workflow.
   Pin the full validation and release plans and reject unsafe dry-run recipes and early publisher calls.
   Reject Make syntax that lets full validation depend on how Make was invoked.
+  Require a visible re-pin for Makefile and Flox manifest edits, and reject unsafe Make startup settings.
   Keep plans stable, validate explicitly before publishing, and reject hidden Make prefixes and CI failure masking.
   Run full validation before publishing the Git tag through `make release`.
 
