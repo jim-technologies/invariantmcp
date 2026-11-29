@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Cache Go tests in the everyday gate and rerun them in the release and CI gate.
+
 ## v0.1.0 — 2026-10-11
 
 First tagged release; `VERSION` records it and the README installs it.

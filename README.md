@@ -46,7 +46,8 @@ make build
 ```
 
 Releases are plain `vX.Y.Z` tags on the repository root; `VERSION` holds the
-current release and `CHANGELOG.md` lists what each one changed.
+current release and `CHANGELOG.md` lists what each one changed. Run
+`flox activate -- make release-check` before creating a release tag.
 
 ## Usage
 

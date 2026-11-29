@@ -87,7 +87,8 @@ If a new client has a field that doesn't fit, add it as a typed field to `Server
 ## Build commands
 
 ```
-make validate    # The gate: lint + test
+make validate    # Everyday gate with cached Go tests
+make validate-full # Full gate with uncached Go tests
 make generate    # Regenerate proto stubs + descriptor
 make build       # Build binary
 make test        # Run tests
@@ -97,8 +98,10 @@ make serve-cli   # Run as CLI
 ```
 
 `make validate` is the gate — the one gate verb every public repository in this
-organisation shares. Here it routes to `lint` and `test`; both still work on
-their own for a narrower run. The shared verbs and the rules behind them are in
+organisation shares. It runs `lint`, cached Go tests and the generation check.
+Public CI and the pre-tag `make release-check` use `make validate-full` to
+rerun the Go tests. The narrower `lint` and `test` targets also work on their
+own. The shared verbs and the rules behind them are in
 [`MAKEFILE-CONTRACT.md`](MAKEFILE-CONTRACT.md).
 
 `make lint` runs `make public-surface` first, and a finding there stops the

@@ -10,7 +10,17 @@ descriptor: ## Rebuild descriptor.binpb only (no code generation)
 
 # The gate. `make validate` is the one gate verb in every public repository in
 # this organisation; here it routes to `lint` and `test`, this repo's full gate.
-validate: lint test verify-generate ## The full offline gate (lint + test + generation check)
+.PHONY: validate-everyday validate-full
+validate: ## Run the everyday gate.
+	@scripts/check-everyday-gate "$(MAKE_COMMAND)"
+	$(MAKE) validate-everyday
+
+validate-everyday: lint test-cached verify-generate
+
+.PHONY: test-cached release-check
+validate-full: lint test verify-generate ## Run the offline gate with uncached Go tests.
+
+release-check: validate-full ## Run the required checks before creating a release tag.
 
 audit: ## Check public surface, module integrity, vulnerabilities and secrets
 	scripts/audit
@@ -44,6 +54,9 @@ serve-cli: ## Run the CLI entrypoint (go run . --cli)
 test: ## Unit tests (go test, uncached)
 	go test -v -count=1 ./...
 
+test-cached:
+	go test -v ./...
+
 clean: ## Remove built binary, descriptor.binpb, and mcpconfig/
 	rm -f descriptor.binpb invariantmcp
 	rm -rf mcpconfig/
@@ -52,7 +65,7 @@ help: ## One-screen help (make help-all for every target)
 	@echo "Daily:"
 	@echo "  make fmt        autofix formatting (buf format + gofmt)"
 	@echo "  make test       unit tests"
-	@echo "  make validate   the full offline gate (lint + test)"
+	@echo "  make validate   the everyday offline gate (lint + test)"
 	@echo "  make generate   regenerate protobuf code + descriptor.binpb"
 	@echo "  make serve-mcp  run the MCP server (stdio)"
 	@echo ""
