@@ -21,7 +21,7 @@ check-everyday-gate: ## Check validation direction and run the guard self-test.
 validate-everyday: lint test-cached verify-generate
 
 .PHONY: test-cached release-check release
-validate-full: lint test verify-generate ## Run the offline gate with uncached Go tests.
+validate-full: check-everyday-gate lint test verify-generate ## Run the offline gate with uncached Go tests.
 
 release-check: validate-full
 
@@ -79,3 +79,7 @@ help: ## One-screen help (make help-all for every target)
 
 help-all: ## Every target with its description
 	@grep -hE '^[a-zA-Z0-9_-]+:.*##' $(MAKEFILE_LIST) | sed -E 's/:.*## /\t/'
+
+.PHONY: pin-everyday-gate
+pin-everyday-gate: ## Refresh reviewed CI and validation pins.
+	@scripts/check-everyday-gate --pin "$(MAKE_COMMAND)"
