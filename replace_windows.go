@@ -11,23 +11,23 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-func createDestination(root *os.Root, name string, content []byte) error {
+func createDestination(root *destinationDirectory, name string, content []byte) error {
 	return replaceDestination(root, name, content, nil)
 }
 
-func replaceDestination(root *os.Root, name string, content []byte, original os.FileInfo) error {
+func replaceDestination(root *destinationDirectory, name string, content []byte, original os.FileInfo) error {
 	user, err := windowsUserSID(currentWindowsUserSID)
 	if err != nil {
 		return err
 	}
-	return replaceInWindowsDirectory(root.Name(), name, user, content, windowsReplacementOperations(root, name, user, original))
+	return replaceInWindowsDirectory(root.path, name, user, content, windowsReplacementOperations(root, name, user, original))
 }
 
-func windowsReplacementOperations(root *os.Root, name, user string, original os.FileInfo) windowsDirectoryReplacement {
-	ops := windowsDirectoryReplacement{
-		openParent: func() (*os.File, error) { return openWindowsReplacementParent(root) },
+func windowsReplacementOperations(root *destinationDirectory, name, user string, original os.FileInfo) windowsDirectoryReplacement[*destinationDirectory] {
+	ops := windowsDirectoryReplacement[*destinationDirectory]{
+		openParent: func() (*destinationDirectory, error) { return openWindowsReplacementParent(root) },
 		readParent: readWindowsParentSecurity,
-		createStage: func(parent *os.File) (*os.File, error) {
+		createStage: func(parent *destinationDirectory) (*os.File, error) {
 			return createWindowsReplacementStage(parent, user)
 		},
 		verifyStage: func(stage *os.File) error {
@@ -35,7 +35,7 @@ func windowsReplacementOperations(root *os.Root, name, user string, original os.
 		},
 		syncStage:    (*os.File).Sync,
 		discardStage: discardWindowsStage,
-		publish: func(stage, parent, target *os.File, closeTarget func() error) (bool, error) {
+		publish: func(stage *os.File, parent *destinationDirectory, target *os.File, closeTarget func() error) (bool, error) {
 			if target == nil {
 				err := renameWindowsStage(stage, parent, name, windows.FileRenameInfo, 0)
 				return err == nil, err
@@ -49,43 +49,27 @@ func windowsReplacementOperations(root *os.Root, name, user string, original os.
 		},
 	}
 	if original != nil {
-		ops.withTarget = func(parent *os.File, publish windowsTargetAction) error {
+		ops.withTarget = func(parent *destinationDirectory, publish windowsTargetAction) error {
 			return withWindowsReplacementTarget(parent, name, user, original, publish)
 		}
 	}
 	return ops
 }
 
-func readWindowsParentSecurity(parent *os.File) (windowsFileSecurity, error) {
-	if err := checkWindowsDirectory(windows.Handle(parent.Fd())); err != nil {
+func readWindowsParentSecurity(parent *destinationDirectory) (windowsFileSecurity, error) {
+	if err := checkWindowsDirectory(parent.handle); err != nil {
 		return windowsFileSecurity{}, err
 	}
-	return readWindowsFileSecurity(parent)
+	return readWindowsHandleSecurity(parent.handle)
 }
 
-func openWindowsReplacementParent(root *os.Root) (*os.File, error) {
-	original, err := root.Stat(".")
+func openWindowsReplacementParent(root *destinationDirectory) (*destinationDirectory, error) {
+	parent, err := openWindowsPinnedDirectory(root.path, root.closeHandle)
 	if err != nil {
 		return nil, err
 	}
-	path, err := filepath.Abs(root.Name())
-	if err != nil {
-		return nil, err
-	}
-	// Extended-length paths also preserve the name used for the no-follow open.
-	if !strings.HasPrefix(path, `\\?\`) {
-		if strings.HasPrefix(path, `\\`) {
-			path = `\\?\UNC\` + path[2:]
-		} else {
-			path = `\\?\` + path
-		}
-	}
-	parent, err := openWindowsPinnedDirectory(path)
-	if err != nil {
-		return nil, err
-	}
-	current, err := parent.Stat()
-	if err == nil && !os.SameFile(original, current) {
+	same, err := sameWindowsDirectory(root.handle, parent.handle)
+	if err == nil && !same {
 		err = fmt.Errorf("directory changed during merge")
 	}
 	if err != nil {
@@ -95,7 +79,7 @@ func openWindowsReplacementParent(root *os.Root) (*os.File, error) {
 	return parent, nil
 }
 
-func openWindowsPinnedDirectory(path string) (*os.File, error) {
+func openWindowsPinnedDirectory(path string, closeHandle func(windows.Handle) error) (*destinationDirectory, error) {
 	path16, err := windows.UTF16PtrFromString(path)
 	if err != nil {
 		return nil, err
@@ -107,10 +91,22 @@ func openWindowsPinnedDirectory(path string) (*os.File, error) {
 		return nil, err
 	}
 	if err := checkWindowsDirectory(handle); err != nil {
-		joinCloseError(&err, "close Windows directory", windows.CloseHandle(handle))
+		joinCloseError(&err, "close Windows directory", closeHandle(handle))
 		return nil, err
 	}
-	return os.NewFile(uintptr(handle), path), nil
+	return &destinationDirectory{handle: handle, path: path, closeHandle: closeHandle}, nil
+}
+
+func sameWindowsDirectory(first, second windows.Handle) (bool, error) {
+	var before, after windows.ByHandleFileInformation
+	if err := windows.GetFileInformationByHandle(first, &before); err != nil {
+		return false, err
+	}
+	if err := windows.GetFileInformationByHandle(second, &after); err != nil {
+		return false, err
+	}
+	return before.VolumeSerialNumber == after.VolumeSerialNumber &&
+		before.FileIndexHigh == after.FileIndexHigh && before.FileIndexLow == after.FileIndexLow, nil
 }
 
 func checkWindowsDirectory(handle windows.Handle) error {
@@ -125,17 +121,17 @@ func checkWindowsDirectory(handle windows.Handle) error {
 	return nil
 }
 
-func createWindowsReplacementStage(parent *os.File, user string) (*os.File, error) {
+func createWindowsReplacementStage(parent *destinationDirectory, user string) (*os.File, error) {
 	// MoveFileEx must be able to take DELETE access on the staging name.
 	return createWindowsPrivateRelativeFile(parent, ".invariantmcp-"+rand.Text(), user,
 		windows.GENERIC_WRITE|windows.READ_CONTROL|windows.DELETE,
 		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE, windows.FILE_CREATE)
 }
 
-func withWindowsReplacementTarget(parent *os.File, name, user string, original os.FileInfo, publish windowsTargetAction) error {
+func withWindowsReplacementTarget(parent *destinationDirectory, name, user string, original os.FileInfo, publish windowsTargetAction) error {
 	var approved string
 	err := replaceVerifiedWindowsFile(original, func() (*os.File, error) {
-		handle, err := openWindowsRelativeHandle(windows.Handle(parent.Fd()), name, windows.GENERIC_READ, 0,
+		handle, err := openWindowsRelativeHandle(parent.handle, name, windows.GENERIC_READ, 0,
 			windows.FILE_OPEN, nil)
 		if err != nil {
 			return nil, err
@@ -168,7 +164,11 @@ func withWindowsReplacementTarget(parent *os.File, name, user string, original o
 }
 
 func readWindowsFileSecurity(file *os.File) (windowsFileSecurity, error) {
-	sd, err := windows.GetSecurityInfo(windows.Handle(file.Fd()), windows.SE_FILE_OBJECT,
+	return readWindowsHandleSecurity(windows.Handle(file.Fd()))
+}
+
+func readWindowsHandleSecurity(handle windows.Handle) (windowsFileSecurity, error) {
+	sd, err := windows.GetSecurityInfo(handle, windows.SE_FILE_OBJECT,
 		windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION)
 	if err != nil {
 		return windowsFileSecurity{}, err
@@ -211,7 +211,7 @@ func discardWindowsStage(stage *os.File) error {
 	return windows.SetFileInformationByHandle(windows.Handle(stage.Fd()), windows.FileDispositionInfo, &disposition, 1)
 }
 
-func renameWindowsStage(stage, parent *os.File, name string, class, flags uint32) error {
+func renameWindowsStage(stage *os.File, parent *destinationDirectory, name string, class, flags uint32) error {
 	type fileRenameInfo struct {
 		flags          uint32
 		rootDirectory  windows.Handle
@@ -227,7 +227,7 @@ func renameWindowsStage(stage, parent *os.File, name string, class, flags uint32
 		return fmt.Errorf("Windows destination name is too long")
 	}
 	info.flags = flags
-	info.rootDirectory = windows.Handle(parent.Fd())
+	info.rootDirectory = parent.handle
 	info.fileNameLength = uint32((len(utf16Name) - 1) * 2)
 	copy(info.fileName[:], utf16Name)
 	if err := windows.SetFileInformationByHandle(windows.Handle(stage.Fd()), class,
@@ -237,13 +237,13 @@ func renameWindowsStage(stage, parent *os.File, name string, class, flags uint32
 	return nil
 }
 
-func moveWindowsStage(stage, parent, target *os.File, closeTarget func() error, name, user string) (published bool, err error) {
+func moveWindowsStage(stage *os.File, parent *destinationDirectory, target *os.File, closeTarget func() error, name, user string) (published bool, err error) {
 	// MoveFileEx resolves both names. Start at the handle's local volume and
 	// keep every directory on the path open without delete sharing. Verify
 	// the last directory against the handle used to create the staging file.
 	const volumeNameGUID = 1
 	path := make([]uint16, 32768)
-	n, err := windows.GetFinalPathNameByHandle(windows.Handle(parent.Fd()), &path[0], uint32(len(path)), volumeNameGUID)
+	n, err := windows.GetFinalPathNameByHandle(parent.handle, &path[0], uint32(len(path)), volumeNameGUID)
 	if err != nil {
 		return false, fmt.Errorf("resolve MoveFileEx directory from handle: %w", err)
 	}
@@ -257,7 +257,7 @@ func moveWindowsStage(stage, parent, target *os.File, closeTarget func() error, 
 	}
 	currentPath := volume + `\`
 	components := strings.Split(strings.TrimSuffix(directory[len(volume):], `\`), `\`)
-	pinned := make([]*os.File, 0, len(components))
+	pinned := make([]*destinationDirectory, 0, len(components))
 	defer func() {
 		for i := len(pinned) - 1; i >= 0; i-- {
 			joinCloseError(&err, "close MoveFileEx directory", pinned[i].Close())
@@ -265,12 +265,12 @@ func moveWindowsStage(stage, parent, target *os.File, closeTarget func() error, 
 	}()
 	for _, component := range components {
 		currentPath = filepath.Join(currentPath, component)
-		dir, err := openWindowsPinnedDirectory(currentPath)
+		dir, err := openWindowsPinnedDirectory(currentPath, parent.closeHandle)
 		if err != nil {
 			return false, fmt.Errorf("pin MoveFileEx directory %q: %w", currentPath, err)
 		}
 		pinned = append(pinned, dir)
-		security, err := readWindowsFileSecurity(dir)
+		security, err := readWindowsHandleSecurity(dir.handle)
 		if err == nil {
 			err = checkWindowsMovePath(security, user)
 		}
@@ -278,15 +278,11 @@ func moveWindowsStage(stage, parent, target *os.File, closeTarget func() error, 
 			return false, fmt.Errorf("refuse MoveFileEx directory %q: %w", currentPath, err)
 		}
 	}
-	verified, err := parent.Stat()
+	same, err := sameWindowsDirectory(parent.handle, pinned[len(pinned)-1].handle)
 	if err != nil {
 		return false, err
 	}
-	resolved, err := pinned[len(pinned)-1].Stat()
-	if err != nil {
-		return false, err
-	}
-	if !os.SameFile(verified, resolved) {
+	if !same {
 		return false, fmt.Errorf("MoveFileEx path resolved to a different directory")
 	}
 	security, err := readWindowsFileSecurity(target)

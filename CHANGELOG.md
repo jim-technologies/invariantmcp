@@ -21,8 +21,9 @@
   at file creation. Require a protected owner-only parent for Windows writes and
   hold it open without delete sharing. Flush the protected staging file and
   recheck the directory and destination security descriptors before replacement.
-  Use `FileRenameInfoEx` with a verified `MoveFileEx` fallback and report handle
-  close failures.
+  Use `FileRenameInfoEx` with a verified `MoveFileEx` fallback. Report failures
+  from closing the destination parent and temporary directory handles. Verify
+  replacement on NTFS using file identities captured from open handles.
 
 - Run module verification and dependency advisory checks in the audit.
 

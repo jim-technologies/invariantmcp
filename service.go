@@ -15,7 +15,11 @@ import (
 // ConfigService implements the mcpconfig.v1.ConfigService RPCs.
 type ConfigService struct{}
 
-func (s *ConfigService) Convert(_ context.Context, req *pb.ConvertRequest) (response *pb.ConvertResponse, err error) {
+func (s *ConfigService) Convert(_ context.Context, req *pb.ConvertRequest) (*pb.ConvertResponse, error) {
+	return convert(req, openDestinationDirectory)
+}
+
+func convert(req *pb.ConvertRequest, openDirectory func(string) (*destinationDirectory, error)) (response *pb.ConvertResponse, err error) {
 	inPath := expandHome(req.In)
 	outPath := expandHome(req.Out)
 
@@ -40,7 +44,7 @@ func (s *ConfigService) Convert(_ context.Context, req *pb.ConvertRequest) (resp
 	if err := os.MkdirAll(filepath.Dir(outPath), 0o700); err != nil {
 		return nil, fmt.Errorf("create dir for %s: %w", outPath, err)
 	}
-	dir, err := os.OpenRoot(filepath.Dir(outPath))
+	dir, err := openDirectory(filepath.Dir(outPath))
 	if err != nil {
 		return nil, fmt.Errorf("open target directory for %s: %w", outPath, err)
 	}
@@ -80,7 +84,7 @@ func expandHome(path string) string {
 	return path
 }
 
-func exportOrMergeTarget(dir *os.Root, name string, adapter Adapter, source *UniversalConfig) (_ []byte, _ int, _ os.FileInfo, err error) {
+func exportOrMergeTarget(dir *destinationDirectory, name string, adapter Adapter, source *UniversalConfig) (_ []byte, _ int, _ os.FileInfo, err error) {
 	file, err := openDestination(dir, name)
 	if os.IsNotExist(err) {
 		out, err := adapter.Export(source)
@@ -111,7 +115,7 @@ func exportOrMergeTarget(dir *os.Root, name string, adapter Adapter, source *Uni
 	return out, count, opened, nil
 }
 
-func writePrivateOutput(dir *os.Root, name string, content []byte, original os.FileInfo) error {
+func writePrivateOutput(dir *destinationDirectory, name string, content []byte, original os.FileInfo) error {
 	if original != nil {
 		return replaceDestination(dir, name, content, original)
 	}

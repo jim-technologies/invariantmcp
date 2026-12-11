@@ -149,13 +149,14 @@ $scratch = New-Item -ItemType Directory -Path (Join-Path $env:USERPROFILE ('inva
 $previousTemp = $env:TEMP
 $previousTmp = $env:TMP
 try {
-    $scratchVolume = Get-Volume -FilePath $scratch.FullName -ErrorAction Stop
+    $marker = New-Item -ItemType File -Path (Join-Path $scratch.FullName 'volume-check') -ErrorAction Stop
+    $scratchVolume = Get-Volume -FilePath $marker.FullName -ErrorAction Stop
     if ($checkoutVolume.FileSystem -ne 'NTFS' -or $scratchVolume.FileSystem -ne 'NTFS') {
         throw 'Use local NTFS for the checkout and fixtures'
     }
     $env:TEMP = $scratch.FullName
     $env:TMP = $scratch.FullName
-    go test -count=1 -v -run '^(TestWindowsPrivateDescriptorRoundTrip|TestWindowsReplacementDescriptors|TestWindowsOpenRefusesCreationWithoutSecurity|TestConvertWindowsByDefault|TestWindowsPublishRefusesACLChangedDuringMerge|TestWindowsReplacementDirectory|TestWindowsFirstWriteRequiresPrivateDirectory|TestWindowsNativeReplacement|TestRenameWindowsReplacement|TestReplaceVerifiedWindowsFile|TestReplaceInWindowsDirectory)$' .
+    go test -count=1 -v -run '^(TestWindowsPrivateDescriptorRoundTrip|TestWindowsReplacementDescriptors|TestWindowsOpenRefusesCreationWithoutSecurity|TestConvertWindowsByDefault|TestConvertWindowsCloseFailures|TestWindowsDirectoryCheckCloseFailures|TestWindowsPublishRefusesACLChangedDuringMerge|TestWindowsReplacementDirectory|TestWindowsFirstWriteRequiresPrivateDirectory|TestWindowsNativeReplacement|TestRenameWindowsReplacement|TestReplaceVerifiedWindowsFile|TestReplaceInWindowsDirectory)$' .
     if ($LASTEXITCODE -ne 0) { throw 'Native NTFS tests failed' }
 } finally {
     $env:TEMP = $previousTemp
@@ -168,9 +169,12 @@ Expect `PASS` for every selected test and subtest.
 
 - First creation and replacement publish the expected bytes. The destination
   owner is the current user and its protected DACL has exactly one explicit
-  full-access ACE for that user. Both native rename paths publish a new file
-  identity, leaving the output and `.invariantmcp.lock` only. The `MoveFileEx`
-  subtest injects an unavailable Ex class and calls the real fallback.
+  full-access ACE for that user. The `create` and `replace` subtests capture the
+  volume and file index from open handles and check each close. Replacement
+  passes only when the final identity differs from the one saved at creation.
+  Both native rename paths apply the same identity check and leave the output
+  and `.invariantmcp.lock` only. The `MoveFileEx` subtests inject an unavailable
+  Ex class and call the real fallback.
 - The DELETE open succeeds before the verified parent opens and after it closes.
   With that parent as the sole directory handle, the open returns
   `ERROR_SHARING_VIOLATION`.
@@ -180,8 +184,10 @@ Expect `PASS` for every selected test and subtest.
   all refuse publication. Existing content remains in place and staging files
   are removed. The target identity and applicable DACL are preserved.
 - The fake rename tests verify that access and sharing errors return directly.
-  The fake close tests verify failure at each of the three handle closes and
-  that cleanup preserves the published output after a successful rename.
+  The close faults cover the conversion parent, the temporary handles used to
+  check directory attributes and identity, the fallback directory pins, and
+  the staging and target files. Each fault returns an error. If a rename has
+  succeeded, the error reports publication and the output stays in place.
 
 ## Example
 

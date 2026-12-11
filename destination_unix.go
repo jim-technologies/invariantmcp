@@ -11,6 +11,12 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+type destinationDirectory = os.Root
+
+func openDestinationDirectory(path string) (*destinationDirectory, error) {
+	return os.OpenRoot(path)
+}
+
 // Lock the opened directory inode so converters using different path spellings
 // still serialize the entire read, merge and publish. Close releases the lock.
 func lockDestination(root *os.Root) (*os.File, error) {

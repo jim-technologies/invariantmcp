@@ -132,18 +132,18 @@ func checkWindowsMovePath(security windowsFileSecurity, user string) error {
 
 type windowsTargetAction func(target *os.File, closeTarget func() error) error
 
-type windowsDirectoryReplacement struct {
-	openParent   func() (*os.File, error)
-	readParent   func(*os.File) (windowsFileSecurity, error)
-	createStage  func(*os.File) (*os.File, error)
+type windowsDirectoryReplacement[Parent interface{ Close() error }] struct {
+	openParent   func() (Parent, error)
+	readParent   func(Parent) (windowsFileSecurity, error)
+	createStage  func(Parent) (*os.File, error)
 	verifyStage  func(*os.File) error
 	syncStage    func(*os.File) error
 	discardStage func(*os.File) error
-	withTarget   func(*os.File, windowsTargetAction) error
-	publish      func(stage, parent, target *os.File, closeTarget func() error) (bool, error)
+	withTarget   func(Parent, windowsTargetAction) error
+	publish      func(stage *os.File, parent Parent, target *os.File, closeTarget func() error) (bool, error)
 }
 
-func replaceInWindowsDirectory(directory, name, user string, content []byte, ops windowsDirectoryReplacement) (err error) {
+func replaceInWindowsDirectory[Parent interface{ Close() error }](directory, name, user string, content []byte, ops windowsDirectoryReplacement[Parent]) (err error) {
 	if name == "" || name == "." || name == ".." || strings.ContainsAny(name, "\\/:\x00") {
 		return fmt.Errorf("invalid Windows replacement file name %q", name)
 	}

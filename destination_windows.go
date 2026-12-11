@@ -3,19 +3,43 @@ package main
 import (
 	"fmt"
 	"os"
+	"path/filepath"
+	"strings"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
 )
 
-func lockDestination(root *os.Root) (*os.File, error) {
-	// Windows byte-range locks require a file. Preserve this inode for later
-	// converters so a waiter and a new process always lock the same file.
-	user, err := windowsUserSID(currentWindowsUserSID)
+type destinationDirectory struct {
+	handle      windows.Handle
+	path        string
+	closeHandle func(windows.Handle) error
+}
+
+func (dir *destinationDirectory) Close() error {
+	return dir.closeHandle(dir.handle)
+}
+
+func openDestinationDirectory(path string) (*destinationDirectory, error) {
+	path, err := filepath.Abs(path)
 	if err != nil {
 		return nil, err
 	}
-	parent, err := openWindowsReplacementParent(root)
+	// Extended-length paths also preserve the name used for the no-follow open.
+	if !strings.HasPrefix(path, `\\?\`) {
+		if strings.HasPrefix(path, `\\`) {
+			path = `\\?\UNC\` + path[2:]
+		} else {
+			path = `\\?\` + path
+		}
+	}
+	return openWindowsPinnedDirectory(path, windows.CloseHandle)
+}
+
+func lockDestination(parent *destinationDirectory) (*os.File, error) {
+	// Windows byte-range locks require a file. Preserve this inode for later
+	// converters so a waiter and a new process always lock the same file.
+	user, err := windowsUserSID(currentWindowsUserSID)
 	if err != nil {
 		return nil, err
 	}
@@ -23,16 +47,12 @@ func lockDestination(root *os.Root) (*os.File, error) {
 	if err == nil {
 		err = checkWindowsParent(security, user)
 	}
-	var lock *os.File
-	if err == nil {
-		lock, err = createWindowsPrivateRelativeFile(parent, ".invariantmcp.lock", user,
-			windows.GENERIC_READ|windows.GENERIC_WRITE, windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE, windows.FILE_OPEN_IF)
-	}
-	joinCloseError(&err, "close Windows lock directory", parent.Close())
 	if err != nil {
-		if lock != nil {
-			joinCloseError(&err, "close Windows destination lock", lock.Close())
-		}
+		return nil, err
+	}
+	lock, err := createWindowsPrivateRelativeFile(parent, ".invariantmcp.lock", user,
+		windows.GENERIC_READ|windows.GENERIC_WRITE, windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE, windows.FILE_OPEN_IF)
+	if err != nil {
 		return nil, err
 	}
 	var rangeStart windows.Overlapped
@@ -43,30 +63,17 @@ func lockDestination(root *os.Root) (*os.File, error) {
 	return lock, nil
 }
 
-func openDestination(root *os.Root, name string) (*os.File, error) {
-	dir, err := root.Open(".")
-	if err != nil {
-		return nil, err
-	}
-	file, err := openRelativeFile(windows.Handle(dir.Fd()), name, windows.GENERIC_READ, windows.FILE_OPEN, nil)
-	if closeErr := dir.Close(); closeErr != nil {
-		joinCloseError(&err, "close Windows destination directory", closeErr)
-		if file != nil {
-			joinCloseError(&err, "close Windows destination", file.Close())
-		}
-		return nil, err
-	}
-	return file, err
+func openDestination(dir *destinationDirectory, name string) (*os.File, error) {
+	return openRelativeFile(dir.handle, name, windows.GENERIC_READ, windows.FILE_OPEN, nil)
 }
 
-func createWindowsPrivateRelativeFile(dir *os.File, name, user string, access, share, disposition uint32) (*os.File, error) {
-	dirHandle := windows.Handle(dir.Fd())
+func createWindowsPrivateRelativeFile(dir *destinationDirectory, name, user string, access, share, disposition uint32) (*os.File, error) {
 	return createWindowsPrivateFile(func() (string, error) { return user, nil }, windows.SecurityDescriptorFromString, func() (bool, error) {
-		return windowsVolumeSupportsACLs(dirHandle)
+		return windowsVolumeSupportsACLs(dir.handle)
 	}, func(sd *windows.SECURITY_DESCRIPTOR) (*os.File, error) {
 		security := windows.SecurityAttributes{SecurityDescriptor: sd}
 		security.Length = uint32(unsafe.Sizeof(security))
-		handle, err := openWindowsRelativeHandle(dirHandle, name, access, share, disposition, &security)
+		handle, err := openWindowsRelativeHandle(dir.handle, name, access, share, disposition, &security)
 		if err != nil {
 			return nil, err
 		}

@@ -367,7 +367,7 @@ func TestReplaceInWindowsDirectory(t *testing.T) {
 			var parent, stage *os.File
 			var calls []string
 			if tt.name == "invalid child name" {
-				err := replaceInWindowsDirectory(directory, "../mcp.json", testWindowsSID, nil, windowsDirectoryReplacement{})
+				err := replaceInWindowsDirectory(directory, "../mcp.json", testWindowsSID, nil, windowsDirectoryReplacement[*os.File]{})
 				if err == nil || !strings.Contains(err.Error(), tt.want) {
 					t.Fatalf("replace = %v, want %q", err, tt.want)
 				}
@@ -387,7 +387,7 @@ func TestReplaceInWindowsDirectory(t *testing.T) {
 			if tt.name == "untrusted parent" {
 				current.dacl = writable
 			}
-			ops := windowsDirectoryReplacement{
+			ops := windowsDirectoryReplacement[*os.File]{
 				openParent: func() (*os.File, error) {
 					calls = append(calls, "open")
 					if tt.fail == "open" {

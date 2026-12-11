@@ -95,10 +95,7 @@ func TestConvertWindowsByDefault(t *testing.T) {
 				}
 				assertWindowsPrivateDescriptor(t, sd, sid)
 			}
-			info, err := os.Stat(target)
-			if err != nil {
-				t.Fatal(err)
-			}
+			info := windowsTestFileInfo(t, target)
 			if step == "create" {
 				original = info
 			} else {
@@ -118,6 +115,83 @@ func TestConvertWindowsByDefault(t *testing.T) {
 	}
 }
 
+func TestConvertWindowsCloseFailures(t *testing.T) {
+	for _, tt := range []struct {
+		name      string
+		parent    bool
+		operation string
+	}{
+		{"parent", true, "close target directory:"},
+		{"replacement parent", false, "close Windows replacement directory:"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			dir, _ := privateWindowsTestDirectory(t)
+			target := filepath.Join(dir, "mcp.json")
+			request := &pb.ConvertRequest{In: filepath.Join("testdata", "cursor", "mcp.json"), Out: target}
+			failure := errors.New("injected Windows close failure")
+			result, err := convert(request, func(path string) (*destinationDirectory, error) {
+				parent, err := openDestinationDirectory(path)
+				if err != nil {
+					return nil, err
+				}
+				parent.closeHandle = func(h windows.Handle) error {
+					if err := windows.CloseHandle(h); err != nil {
+						return err
+					}
+					if (h == parent.handle) == tt.parent {
+						return failure
+					}
+					return nil
+				}
+				return parent, nil
+			})
+			if result != nil || !errors.Is(err, failure) ||
+				!strings.Contains(err.Error(), tt.operation) || !strings.Contains(err.Error(), "was published") {
+				t.Fatalf("conversion with close failure = %v, %v", result, err)
+			}
+			if _, err := os.ReadFile(target); err != nil {
+				t.Fatalf("published output is missing: %v", err)
+			}
+		})
+	}
+}
+
+func TestWindowsDirectoryCheckCloseFailures(t *testing.T) {
+	for _, check := range []string{"attributes", "identity"} {
+		t.Run(check, func(t *testing.T) {
+			dir := t.TempDir()
+			failure := errors.New("injected Windows close failure")
+			closeWithError := func(handle windows.Handle) error {
+				if err := windows.CloseHandle(handle); err != nil {
+					return err
+				}
+				return failure
+			}
+			var probe *destinationDirectory
+			var err error
+			var want string
+			if check == "attributes" {
+				file := filepath.Join(dir, "not-a-directory")
+				if err := os.WriteFile(file, []byte("fixture"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				want = "expected a directory"
+				probe, err = openWindowsPinnedDirectory(file, closeWithError)
+			} else {
+				parent := openWindowsTestDestination(t, dir)
+				probeRoot := *parent
+				probeRoot.path = t.TempDir()
+				probeRoot.closeHandle = closeWithError
+				want = "directory changed during merge"
+				probe, err = openWindowsReplacementParent(&probeRoot)
+			}
+			if probe != nil || !errors.Is(err, failure) || !strings.Contains(err.Error(), want) {
+				t.Fatalf("directory %s check = %v, %v, want check and close errors", check, probe, err)
+			}
+		})
+	}
+}
+
 func TestWindowsPublishRefusesACLChangedDuringMerge(t *testing.T) {
 	dir, sid := privateWindowsTestDirectory(t)
 	target := filepath.Join(dir, "mcp.json")
@@ -129,20 +203,8 @@ func TestWindowsPublishRefusesACLChangedDuringMerge(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	root, err := os.OpenRoot(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer root.Close()
-	existing, err := openDestination(root, "mcp.json")
-	if err != nil {
-		t.Fatal(err)
-	}
-	original, err := existing.Stat()
-	joinCloseError(&err, "close original destination", existing.Close())
-	if err != nil {
-		t.Fatal(err)
-	}
+	root := openWindowsTestDestination(t, dir)
+	original := windowsTestFileInfo(t, target)
 	// Drop FILE_EXECUTE while preserving the rights needed to read and clean up
 	// the fixture. This changes the DACL without changing the merge's metadata.
 	sd, err := windows.SecurityDescriptorFromString("D:P(A;;0x1f01df;;;" + sid + ")")
@@ -171,9 +233,8 @@ func TestWindowsPublishRefusesACLChangedDuringMerge(t *testing.T) {
 	if err != nil || string(after) != string(content) {
 		t.Fatalf("destination contents changed, read error = %v", err)
 	}
-	current, err := os.Stat(target)
-	if err != nil || !os.SameFile(original, current) {
-		t.Fatalf("refusal changed destination identity: %v", err)
+	if !os.SameFile(original, windowsTestFileInfo(t, target)) {
+		t.Fatal("refusal changed destination identity")
 	}
 	security, err := windows.GetNamedSecurityInfo(target, windows.SE_FILE_OBJECT,
 		windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION)
@@ -190,14 +251,7 @@ func TestWindowsReplacementDirectory(t *testing.T) {
 	t.Run("protected parent rejects DELETE opens", func(t *testing.T) {
 		dir, _ := privateWindowsTestDirectory(t)
 		assertWindowsDeleteOpen(t, dir)
-		root, err := os.OpenRoot(dir)
-		if err != nil {
-			t.Fatal(err)
-		}
-		parent, err := openWindowsReplacementParent(root)
-		if closeErr := root.Close(); closeErr != nil {
-			t.Fatal(closeErr)
-		}
+		parent, err := openDestinationDirectory(dir)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -227,20 +281,13 @@ func TestWindowsReplacementDirectory(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			original, err := os.Stat(path)
-			if err != nil {
-				t.Fatal(err)
-			}
+			original := windowsTestFileInfo(t, path)
 			before, err := windows.GetNamedSecurityInfo(path, windows.SE_FILE_OBJECT,
 				windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION)
 			if err != nil {
 				t.Fatal(err)
 			}
-			root, err := os.OpenRoot(dir)
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer root.Close()
+			root := openWindowsTestDestination(t, dir)
 			ops := windowsReplacementOperations(root, "mcp.json", user, original)
 
 			want := dir
@@ -252,9 +299,13 @@ func TestWindowsReplacementDirectory(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				defer windows.CloseHandle(editor)
+				defer func() {
+					if err := windows.CloseHandle(editor); err != nil {
+						t.Error(err)
+					}
+				}()
 				withTarget := ops.withTarget
-				ops.withTarget = func(parent *os.File, publish windowsTargetAction) error {
+				ops.withTarget = func(parent *destinationDirectory, publish windowsTargetAction) error {
 					return withTarget(parent, func(target *os.File, closeTarget func() error) error {
 						dacl := windowsTestDACL(t, "D:P(A;;FA;;;"+user+")(A;;0x2;;;WD)")
 						if err := windows.SetSecurityInfo(editor, windows.SE_FILE_OBJECT,
@@ -266,7 +317,7 @@ func TestWindowsReplacementDirectory(t *testing.T) {
 				}
 			case "rename fails":
 				want = "rename Windows replacement file"
-				ops.publish = func(stage, parent, _ *os.File, _ func() error) (bool, error) {
+				ops.publish = func(stage *os.File, parent *destinationDirectory, _ *os.File, _ func() error) (bool, error) {
 					// Force the actual rename API to refuse an occupied directory name.
 					err := renameWindowsStage(stage, parent, "occupied", windows.FileRenameInfoEx,
 						windows.FILE_RENAME_REPLACE_IF_EXISTS|windows.FILE_RENAME_POSIX_SEMANTICS)
@@ -280,9 +331,8 @@ func TestWindowsReplacementDirectory(t *testing.T) {
 			if err == nil || !strings.Contains(err.Error(), want) {
 				t.Fatalf("replacement = %v, want %q", err, want)
 			}
-			current, err := os.Stat(path)
-			if err != nil || !os.SameFile(original, current) {
-				t.Fatalf("refusal changed destination identity: %v", err)
+			if !os.SameFile(original, windowsTestFileInfo(t, path)) {
+				t.Fatal("refusal changed destination identity")
 			}
 			if after, err := os.ReadFile(path); err != nil || string(after) != string(content) {
 				t.Fatalf("refusal changed destination contents: %v", err)
@@ -346,16 +396,14 @@ func TestWindowsFirstWriteRequiresPrivateDirectory(t *testing.T) {
 }
 
 func TestWindowsNativeReplacement(t *testing.T) {
-	for _, useFallback := range []bool{false, true} {
-		name := "FileRenameInfoEx"
-		if useFallback {
-			name = "MoveFileEx"
-		}
-		t.Run(name, func(t *testing.T) { testWindowsNativeReplacement(t, useFallback) })
-	}
+	t.Run("FileRenameInfoEx", func(t *testing.T) { testWindowsNativeReplacement(t, false, nil) })
+	t.Run("MoveFileEx", func(t *testing.T) { testWindowsNativeReplacement(t, true, nil) })
+	t.Run("MoveFileEx directory close failure", func(t *testing.T) {
+		testWindowsNativeReplacement(t, true, errors.New("injected Windows close failure"))
+	})
 }
 
-func testWindowsNativeReplacement(t *testing.T, useFallback bool) {
+func testWindowsNativeReplacement(t *testing.T, useFallback bool, pinCloseFailure error) {
 	t.Helper()
 	dir, user := privateWindowsTestDirectory(t)
 	const name = "mcp.json"
@@ -364,33 +412,41 @@ func testWindowsNativeReplacement(t *testing.T, useFallback bool) {
 	if _, err := (&ConfigService{}).Convert(t.Context(), req); err != nil {
 		t.Fatal(err)
 	}
-	original, err := os.Stat(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	root, err := os.OpenRoot(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer root.Close()
+	original := windowsTestFileInfo(t, path)
+	root := openWindowsTestDestination(t, dir)
 	ops := windowsReplacementOperations(root, name, user, original)
-	ops.publish = func(stage, parent, target *os.File, closeTarget func() error) (bool, error) {
+	ops.publish = func(stage *os.File, parent *destinationDirectory, target *os.File, closeTarget func() error) (bool, error) {
 		if !useFallback {
 			err := renameWindowsStage(stage, parent, name, windows.FileRenameInfoEx,
 				windows.FILE_RENAME_REPLACE_IF_EXISTS|windows.FILE_RENAME_POSIX_SEMANTICS)
 			return err == nil, err
+		}
+		if pinCloseFailure != nil {
+			// Only the fallback's temporary directory handles inherit this fake.
+			fallbackParent := *parent
+			fallbackParent.closeHandle = func(handle windows.Handle) error {
+				if err := windows.CloseHandle(handle); err != nil {
+					return err
+				}
+				return pinCloseFailure
+			}
+			parent = &fallbackParent
 		}
 		return renameWindowsReplacement(func() error { return windows.ERROR_INVALID_PARAMETER }, func() (bool, error) {
 			return moveWindowsStage(stage, parent, target, closeTarget, name, user)
 		})
 	}
 	const content = "native replacement"
-	if err := replaceInWindowsDirectory(dir, name, user, []byte(content), ops); err != nil {
+	err := replaceInWindowsDirectory(dir, name, user, []byte(content), ops)
+	if pinCloseFailure == nil && err != nil {
 		t.Fatal(err)
 	}
-	current, err := os.Stat(path)
-	if err != nil || os.SameFile(original, current) {
-		t.Fatalf("replacement did not publish a different file: %v", err)
+	if pinCloseFailure != nil && (!errors.Is(err, pinCloseFailure) ||
+		!strings.Contains(err.Error(), "close MoveFileEx directory") || !strings.Contains(err.Error(), "was published")) {
+		t.Fatalf("replacement with temporary directory close failure = %v", err)
+	}
+	if os.SameFile(original, windowsTestFileInfo(t, path)) {
+		t.Fatal("replacement did not publish a different file")
 	}
 	if after, err := os.ReadFile(path); err != nil || string(after) != content {
 		t.Fatalf("replacement contents = %q, read error = %v", after, err)
@@ -405,6 +461,35 @@ func testWindowsNativeReplacement(t *testing.T, useFallback bool) {
 	if err != nil || len(entries) != 2 || entries[0].Name() != ".invariantmcp.lock" || entries[1].Name() != name {
 		t.Fatalf("unexpected entries after replacement: %v, %v", entries, err)
 	}
+}
+
+func windowsTestFileInfo(t *testing.T, path string) os.FileInfo {
+	t.Helper()
+	file, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// On Windows File.Stat captures the volume and file index from the open handle.
+	info, err := file.Stat()
+	joinCloseError(&err, "close Windows identity snapshot", file.Close())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return info
+}
+
+func openWindowsTestDestination(t *testing.T, path string) *destinationDirectory {
+	t.Helper()
+	dir, err := openDestinationDirectory(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := dir.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	return dir
 }
 
 func privateWindowsTestDirectory(t *testing.T) (dir, user string) {
