@@ -121,14 +121,21 @@ MOVEFILE_WRITE_THROUGH`. This compatibility path requires a local volume GUID
 path whose directories can be held open without delete sharing and verified
 against untrusted path changes. It verifies the resolved parent identity and
 checks for untrusted write access on the target before closing the target for
-the legacy rename. A close failure returns an error. If the rename already
-published the output, the error reports that outcome.
+the legacy rename.
 
 The Windows threat model trusts SYSTEM and local Administrators and excludes
 handles other principals opened before the directory became owner-only.
 Windows does not revoke access already granted to an open handle. After
 restricting a directory, close those handles or restart the processes that
 hold them before running the converter.
+
+The close-result rule covers handles to the source file, the destination file,
+its staging file, and the destination directory chain up to and including the
+verified parent. A failed close on any of these handles returns an error. If
+the output has already been published, the error reports that outcome. Handles
+to other objects are outside this rule, including registry keys Go's time
+package reads to name the local time zone and handles the Go runtime opens for
+its own use.
 
 ### Verify on native NTFS
 

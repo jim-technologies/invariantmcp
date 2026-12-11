@@ -11,6 +11,12 @@ import (
 	"testing"
 )
 
+// The Windows close-result rule requires an error on a failed close of a
+// handle to the source, destination, staging file, or any directory in the
+// destination chain up to and including the verified parent. Other handles,
+// including Go's local time-zone registry keys and handles the Go runtime
+// opens for its own use, are outside the rule. This test checks for direct
+// uses of the listed os helpers in Windows production files.
 func TestWindowsConversionBansUncheckedCloseHelpers(t *testing.T) {
 	// Go 1.27.4 os.ReadFile drops the source close. MkdirAll calls Stat
 	// and Lstat, whose Windows implementation drops search and file closes.

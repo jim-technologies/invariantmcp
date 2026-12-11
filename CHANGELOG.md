@@ -21,11 +21,13 @@
   at file creation. Require a protected owner-only parent for Windows writes and
   hold it open without delete sharing. Flush the protected staging file and
   recheck the directory and destination security descriptors before replacement.
-  Use `FileRenameInfoEx` with a verified `MoveFileEx` fallback. Report failures
-  from closing the source, destination parent, and temporary directory handles.
-  Verify newly created Windows directory components through no-reparse handles
-  before locking. Verify replacement on NTFS using file identities captured from
-  open handles.
+  Use `FileRenameInfoEx` with a verified `MoveFileEx` fallback. Return an error
+  on any failed close of a handle to the source, destination, staging file, or
+  destination directory chain up to and including the verified parent. The
+  rule excludes other objects, including Go's local time-zone registry keys
+  and handles the Go runtime opens for its own use. Verify newly created
+  Windows directory components through no-reparse handles before locking.
+  Verify replacement on NTFS using file identities captured from open handles.
 
 - Run module verification and dependency advisory checks in the audit.
 
