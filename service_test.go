@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -12,6 +13,7 @@ import (
 )
 
 func TestConvert(t *testing.T) {
+	requirePOSIXConversion(t)
 	tests := []struct {
 		name string
 		in   string // relative to testdata
@@ -107,6 +109,7 @@ func TestConvertUnknownPath(t *testing.T) {
 }
 
 func TestConvertRejectsDestinationSymlink(t *testing.T) {
+	requirePOSIXConversion(t)
 	dir := t.TempDir()
 	target := filepath.Join(dir, "managed.json")
 	original := []byte("{\"mcpServers\":{}}\n")
@@ -133,6 +136,7 @@ func TestConvertRejectsDestinationSymlink(t *testing.T) {
 }
 
 func TestConvertMergesExistingTarget(t *testing.T) {
+	requirePOSIXConversion(t)
 	svc := &ConfigService{}
 	inPath := filepath.Join("testdata", "cursor", "mcp.json")
 	outDir := t.TempDir()
@@ -179,6 +183,7 @@ func TestConvertMergesExistingTarget(t *testing.T) {
 }
 
 func TestConvertPreservesUnrelatedTargetFields(t *testing.T) {
+	requirePOSIXConversion(t)
 	svc := &ConfigService{}
 	inPath := filepath.Join("testdata", "cursor", "mcp.json")
 	outDir := t.TempDir()
@@ -255,6 +260,7 @@ func assertPrivateOutput(t *testing.T, path string) {
 }
 
 func TestConcurrentConversionsPreserveEveryMerge(t *testing.T) {
+	requirePOSIXConversion(t)
 	const conversions = 12
 	out := filepath.Join(t.TempDir(), "mcp.json")
 	var inputs []string
@@ -296,6 +302,7 @@ func TestConcurrentConversionsPreserveEveryMerge(t *testing.T) {
 }
 
 func TestPublishRejectsDestinationReplacedDuringMerge(t *testing.T) {
+	requirePOSIXConversion(t)
 	dir, err := os.OpenRoot(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -323,5 +330,30 @@ func TestPublishRejectsDestinationReplacedDuringMerge(t *testing.T) {
 	data, err := dir.ReadFile(dest)
 	if err != nil || string(data) != "replacement" {
 		t.Fatal("replacement was modified")
+	}
+}
+
+func requirePOSIXConversion(t *testing.T) {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("config conversion requires POSIX file permissions")
+	}
+}
+
+func TestConvertRefusesWindowsWithoutWriting(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("Windows conversion refusal")
+	}
+	root := t.TempDir()
+	target := filepath.Join(root, "new", "mcp.json")
+	_, err := (&ConfigService{}).Convert(t.Context(), &pb.ConvertRequest{
+		In:  filepath.Join("testdata", "cursor", "mcp.json"),
+		Out: target,
+	})
+	if err == nil || !strings.Contains(err.Error(), "config conversion is unavailable on Windows") {
+		t.Errorf("Convert() error = %v, want Windows refusal", err)
+	}
+	if _, err := os.Stat(filepath.Dir(target)); !os.IsNotExist(err) {
+		t.Errorf("destination directory should be absent, stat returned %v", err)
 	}
 }

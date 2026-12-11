@@ -16,7 +16,8 @@
 
 - Update the Go toolchain and the selected x/net dependency set.
 
-- Retire the HTTP projection and protect local destination replacement and merges.
+- Retire the HTTP projection, protect local destination replacement and merges
+  on POSIX, and refuse conversions on Windows.
 
 - Run module verification and dependency advisory checks in the audit.
 

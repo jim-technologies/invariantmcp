@@ -14,6 +14,7 @@ import (
 )
 
 func TestGeneratedRegistrationConvertsThroughConnect(t *testing.T) {
+	requirePOSIXConversion(t)
 	server, err := configServer()
 	if err != nil {
 		t.Fatal(err)

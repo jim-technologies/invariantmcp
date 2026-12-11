@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 
 	pb "github.com/jim-technologies/invariantmcp/mcpconfig/v1"
@@ -16,6 +17,10 @@ import (
 type ConfigService struct{}
 
 func (s *ConfigService) Convert(_ context.Context, req *pb.ConvertRequest) (*pb.ConvertResponse, error) {
+	if runtime.GOOS == "windows" {
+		return nil, fmt.Errorf("config conversion is unavailable on Windows because it requires POSIX file permissions; run the converter on Linux or macOS")
+	}
+
 	inPath := expandHome(req.In)
 	outPath := expandHome(req.Out)
 

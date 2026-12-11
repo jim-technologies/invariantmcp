@@ -93,8 +93,9 @@ Add to your AI client's MCP config:
 
 Your AI agent can then call `ConfigService.Convert` to translate configs between clients.
 
-Config conversion is available through the local CLI and MCP over stdio.
-Converted files are saved with owner-only permissions.
+On POSIX systems, config conversion is available through the local CLI and MCP
+over stdio and saves files with owner-only permissions. Windows requests are
+refused before any files are read or written. Run the converter on Linux or macOS.
 
 ## Example
 
@@ -288,7 +289,7 @@ If the new client has a field that doesn't exist in the IR, add it as a typed fi
 Apache 2.0
 
 
-The converter merges and atomically replaces a regular destination file,
+On POSIX, the converter merges and atomically replaces a regular destination file,
 with permissions restricted to its owner. For a symlink-managed client
 configuration, point the converter at the managed regular file using that
 client's usual filename, or convert to a regular file with that name in a
