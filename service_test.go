@@ -1,10 +1,8 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -340,79 +338,4 @@ func requirePOSIXConversion(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("config conversion requires POSIX file permissions")
 	}
-}
-
-func TestConvertRefusesWindowsWithoutWriting(t *testing.T) {
-	if runtime.GOOS != "windows" {
-		t.Skip("Windows conversion admission")
-	}
-	t.Setenv(windowsConversionOptIn, "")
-	root := t.TempDir()
-	target := filepath.Join(root, "new", "mcp.json")
-	_, err := (&ConfigService{}).Convert(t.Context(), &pb.ConvertRequest{
-		In:  filepath.Join("testdata", "cursor", "mcp.json"),
-		Out: target,
-	})
-	if err == nil || !strings.Contains(err.Error(), windowsConversionOptIn+"=1") {
-		t.Errorf("Convert() error = %v, want Windows refusal", err)
-	}
-	if _, err := os.Stat(filepath.Dir(target)); !os.IsNotExist(err) {
-		t.Errorf("destination directory should be absent, stat returned %v", err)
-	}
-}
-
-func TestConvertWindowsOptInWritesOutput(t *testing.T) {
-	if runtime.GOOS != "windows" {
-		t.Skip("Windows conversion admission")
-	}
-	t.Setenv(windowsConversionOptIn, "1")
-	target := filepath.Join(t.TempDir(), "mcp.json")
-	_, err := (&ConfigService{}).Convert(t.Context(), &pb.ConvertRequest{
-		In:  filepath.Join("testdata", "cursor", "mcp.json"),
-		Out: target,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if info, err := os.Stat(target); err != nil || info.Size() == 0 {
-		t.Fatalf("expected populated destination, stat returned %v, %v", info, err)
-	}
-}
-
-func TestAuthorizeWindowsConversion(t *testing.T) {
-	for _, optIn := range []string{"", "0", "true", "1"} {
-		t.Run("opt-in="+optIn, func(t *testing.T) {
-			var warnings bytes.Buffer
-			getenv := func(key string) string {
-				if key != windowsConversionOptIn {
-					t.Fatalf("read unexpected environment variable %q", key)
-				}
-				return optIn
-			}
-			err := authorizeConversion("windows", getenv, &warnings)
-			if optIn == "1" {
-				if err != nil || !strings.Contains(warnings.String(), "Warning: Windows conversion") ||
-					!strings.Contains(warnings.String(), "ACL") {
-					t.Fatalf("authorization returned %v and warning %q", err, &warnings)
-				}
-			} else if err == nil || !strings.Contains(err.Error(), windowsConversionOptIn+"=1") || warnings.Len() != 0 {
-				t.Fatalf("expected refusal, got %v and warning %q", err, &warnings)
-			}
-		})
-	}
-	if err := authorizeConversion("windows", func(string) string { return "1" }, failingWarningWriter{}); err == nil {
-		t.Fatal("allowed conversion without printing the warning")
-	}
-	if err := authorizeConversion("linux", func(string) string {
-		t.Fatal("looked up the Windows opt-in on Linux")
-		return ""
-	}, io.Discard); err != nil {
-		t.Fatal(err)
-	}
-}
-
-type failingWarningWriter struct{}
-
-func (failingWarningWriter) Write([]byte) (int, error) {
-	return 0, io.ErrClosedPipe
 }

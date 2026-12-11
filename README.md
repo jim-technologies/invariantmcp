@@ -94,13 +94,11 @@ Add to your AI client's MCP config:
 Your AI agent can then call `ConfigService.Convert` to translate configs between clients.
 
 Config conversion is available through the local CLI and MCP over stdio.
-On POSIX, converted files are created with mode 0600. Windows conversion is
-off by default because output can inherit directory ACLs and replacing a file
-can weaken its existing ACL. Set
-`INVARIANTMCP_ALLOW_UNSAFE_WINDOWS_CONVERSION=1` in the converter process
-environment to enable the previous Windows file behavior. The converter warns
-on stderr before file I/O. Use a private destination directory and verify the
-converted file's ACL.
+On POSIX, converted files are created with mode 0600. On Windows, the converter
+creates files with a protected DACL granting full access only to the current
+user's SID. It refuses replacement when it cannot establish that the existing
+DACL already gives that SID full access. The destination filesystem must
+support persistent ACLs.
 
 ## Example
 

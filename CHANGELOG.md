@@ -16,9 +16,9 @@
 
 - Build offline with Flox Go 1.27.4 and x/net v0.64.0.
 
-- Retire the HTTP projection, protect local destination replacement and merges
-  on POSIX, and require an explicit opt-in and stderr warning for Windows
-  conversions.
+- Retire the HTTP projection and protect local destination replacement and
+  merges. Enable Windows conversion by default with a protected per-user DACL
+  at file creation and refuse replacements that could widen access.
 
 - Run module verification and dependency advisory checks in the audit.
 

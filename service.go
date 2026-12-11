@@ -7,7 +7,6 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 
 	pb "github.com/jim-technologies/invariantmcp/mcpconfig/v1"
@@ -16,26 +15,7 @@ import (
 // ConfigService implements the mcpconfig.v1.ConfigService RPCs.
 type ConfigService struct{}
 
-const windowsConversionOptIn = "INVARIANTMCP_ALLOW_UNSAFE_WINDOWS_CONVERSION"
-
-func authorizeConversion(platform string, getenv func(string) string, warnings io.Writer) error {
-	if platform != "windows" {
-		return nil
-	}
-	if getenv(windowsConversionOptIn) != "1" {
-		return fmt.Errorf("Windows conversion requires %s=1 because output ACLs can expose configuration contents or weaken existing permissions", windowsConversionOptIn)
-	}
-	if _, err := fmt.Fprintln(warnings, "Warning: Windows conversion can expose configuration contents or weaken existing file ACLs. Use a private destination directory and check the output ACL."); err != nil {
-		return fmt.Errorf("print Windows conversion warning: %w", err)
-	}
-	return nil
-}
-
 func (s *ConfigService) Convert(_ context.Context, req *pb.ConvertRequest) (*pb.ConvertResponse, error) {
-	if err := authorizeConversion(runtime.GOOS, os.Getenv, os.Stderr); err != nil {
-		return nil, err
-	}
-
 	inPath := expandHome(req.In)
 	outPath := expandHome(req.Out)
 
@@ -125,11 +105,9 @@ func exportOrMergeTarget(dir *os.Root, name string, adapter Adapter, source *Uni
 	return out, count, opened, nil
 }
 
-// Replace the target with a temporary file created with mode 0600. Windows
-// inherits ACLs, so Convert requires an explicit opt-in on that platform.
 func writePrivateOutput(dir *os.Root, name string, content []byte, original os.FileInfo) error {
 	temp := ".invariantmcp-" + rand.Text()
-	file, err := dir.OpenFile(temp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	file, err := createPrivateOutput(dir, temp)
 	if err != nil {
 		return err
 	}
@@ -145,13 +123,13 @@ func writePrivateOutput(dir *os.Root, name string, content []byte, original os.F
 		// Publish a newly created destination only while its name is still free.
 		return dir.Link(temp, name)
 	}
-	current, err := dir.Lstat(name)
-	if err != nil {
-		return fmt.Errorf("recheck destination: %w", err)
-	}
+	return replaceDestination(dir, temp, name, original)
+}
+
+func checkDestinationUnchanged(original, current os.FileInfo) error {
 	if !os.SameFile(original, current) || original.Size() != current.Size() ||
 		original.Mode() != current.Mode() || !original.ModTime().Equal(current.ModTime()) {
 		return fmt.Errorf("destination changed during merge")
 	}
-	return dir.Rename(temp, name)
+	return nil
 }
