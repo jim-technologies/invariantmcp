@@ -36,7 +36,7 @@ release: ## Create and push the annotated vVERSION tag after the release guards.
 	$(MAKE) release-check
 	scripts/release.sh
 
-audit: ## Check public surface, module integrity, vulnerabilities and secrets
+audit: ## Check Go module integrity and dependency vulnerabilities
 	scripts/audit
 
 verify-generate: ## Verify bindings and runtime descriptor match the authored proto

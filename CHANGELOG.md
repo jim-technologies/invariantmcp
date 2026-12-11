@@ -18,6 +18,8 @@
 
 - Retire the HTTP projection and protect local destination replacement and merges.
 
+- Run module verification and dependency advisory checks in the audit.
+
 ## v0.1.0 — 2026-10-11
 
 First tagged release; `VERSION` records it and the README installs it.
