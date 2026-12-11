@@ -14,6 +14,8 @@
   Keep plans stable, validate explicitly before publishing, and reject hidden Make prefixes and CI failure masking.
   Run full validation before publishing the Git tag through `make release`.
 
+- Update the Go toolchain and the selected x/net dependency set.
+
 ## v0.1.0 — 2026-10-11
 
 First tagged release; `VERSION` records it and the README installs it.

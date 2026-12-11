@@ -4,7 +4,7 @@ schema-version = "1.12.0"
 # Flox supplies the exact patched Go release the gate builds with, so nothing
 # downloads a toolchain at run time. It sits in its own group because the
 # catalog's 1.27 line is a separate package from the bootstrap `go`.
-go = { pkg-path = "go_1_27", version = "1.27.2", pkg-group = "go" }
+go = { pkg-path = "go_1_27", version = "1.27.4", pkg-group = "go" }
 
 # The proto slice of the gate is `buf lint`. Pinning it keeps a catalog bump
 # from changing what lint accepts between a developer machine and CI. It sits
