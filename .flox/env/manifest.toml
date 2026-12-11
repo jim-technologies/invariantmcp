@@ -1,9 +1,7 @@
 schema-version = "1.12.0"
 
 [install]
-# Flox supplies the exact patched Go release the gate builds with, so nothing
-# downloads a toolchain at run time. It sits in its own group because the
-# catalog's 1.27 line is a separate package from the bootstrap `go`.
+# Bootstrap the pinned toolchain below until the Flox catalog carries it.
 go = { pkg-path = "go_1_27", version = "1.27.4", pkg-group = "go" }
 
 # The proto slice of the gate is `buf lint`. Pinning it keeps a catalog bump
@@ -26,6 +24,7 @@ gnused = { pkg-path = "gnused", pkg-group = "repo-tools" }
 gnugrep = { pkg-path = "gnugrep", pkg-group = "repo-tools" }
 
 [vars]
+GOTOOLCHAIN = "go1.27.5"
 GOFLAGS = "-mod=readonly"
 GOENV = "off"
 
