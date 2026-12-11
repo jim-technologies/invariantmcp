@@ -2,7 +2,9 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -35,15 +37,25 @@ func (s *ConfigService) Convert(_ context.Context, req *pb.ConvertRequest) (*pb.
 		return nil, fmt.Errorf("parse %s: %w", from.ID(), err)
 	}
 
-	out, count, err := exportOrMergeTarget(outPath, to, cfg)
-	if err != nil {
-		return nil, err
-	}
-
-	if err := os.MkdirAll(filepath.Dir(outPath), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(outPath), 0o700); err != nil {
 		return nil, fmt.Errorf("create dir for %s: %w", outPath, err)
 	}
-	if err := os.WriteFile(outPath, out, 0o644); err != nil {
+	dir, err := os.OpenRoot(filepath.Dir(outPath))
+	if err != nil {
+		return nil, fmt.Errorf("open target directory for %s: %w", outPath, err)
+	}
+	defer dir.Close()
+	name := filepath.Base(outPath)
+	lock, err := lockDestination(dir)
+	if err != nil {
+		return nil, fmt.Errorf("lock target directory for %s: %w", outPath, err)
+	}
+	defer lock.Close()
+	out, count, original, err := exportOrMergeTarget(dir, name, to, cfg)
+	if err != nil {
+		return nil, fmt.Errorf("target %s: %w", outPath, err)
+	}
+	if err := writePrivateOutput(dir, name, out, original); err != nil {
 		return nil, fmt.Errorf("write %s: %w", outPath, err)
 	}
 
@@ -62,21 +74,64 @@ func expandHome(path string) string {
 	return path
 }
 
-func exportOrMergeTarget(path string, adapter Adapter, source *UniversalConfig) ([]byte, int, error) {
-	data, err := os.ReadFile(path)
-	if err != nil {
-		if os.IsNotExist(err) {
-			out, err := adapter.Export(source)
-			if err != nil {
-				return nil, 0, fmt.Errorf("export %s: %w", adapter.ID(), err)
-			}
-			return out, len(source.Servers), nil
+func exportOrMergeTarget(dir *os.Root, name string, adapter Adapter, source *UniversalConfig) ([]byte, int, os.FileInfo, error) {
+	file, err := openDestination(dir, name)
+	if os.IsNotExist(err) {
+		out, err := adapter.Export(source)
+		if err != nil {
+			return nil, 0, nil, fmt.Errorf("export %s: %w", adapter.ID(), err)
 		}
-		return nil, 0, fmt.Errorf("read %s: %w", path, err)
+		return out, len(source.Servers), nil, nil
+	}
+	if err != nil {
+		return nil, 0, nil, err
+	}
+	defer file.Close()
+	opened, err := file.Stat()
+	if err != nil {
+		return nil, 0, nil, err
+	}
+	if !opened.Mode().IsRegular() {
+		return nil, 0, nil, fmt.Errorf("destination must be a regular file")
+	}
+	data, err := io.ReadAll(file)
+	if err != nil {
+		return nil, 0, nil, err
 	}
 	out, count, err := adapter.Merge(data, source)
 	if err != nil {
-		return nil, 0, fmt.Errorf("merge existing %s target: %w", adapter.ID(), err)
+		return nil, 0, nil, fmt.Errorf("merge existing %s target: %w", adapter.ID(), err)
 	}
-	return out, count, nil
+	return out, count, opened, nil
+}
+
+// Replace the target with a private file, including when the old target
+// already existed with broader permissions.
+func writePrivateOutput(dir *os.Root, name string, content []byte, original os.FileInfo) error {
+	temp := ".invariantmcp-" + rand.Text()
+	file, err := dir.OpenFile(temp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return err
+	}
+	defer dir.Remove(temp)
+	_, writeErr := file.Write(content)
+	if err := file.Close(); err != nil && writeErr == nil {
+		return err
+	}
+	if writeErr != nil {
+		return writeErr
+	}
+	if original == nil {
+		// Publish a newly created destination only while its name is still free.
+		return dir.Link(temp, name)
+	}
+	current, err := dir.Lstat(name)
+	if err != nil {
+		return fmt.Errorf("recheck destination: %w", err)
+	}
+	if !os.SameFile(original, current) || original.Size() != current.Size() ||
+		original.Mode() != current.Mode() || !original.ModTime().Equal(current.ModTime()) {
+		return fmt.Errorf("destination changed during merge")
+	}
+	return dir.Rename(temp, name)
 }

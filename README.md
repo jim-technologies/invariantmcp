@@ -93,18 +93,8 @@ Add to your AI client's MCP config:
 
 Your AI agent can then call `ConfigService.Convert` to translate configs between clients.
 
-### HTTP
-
-```bash
-invariantmcp --http 8080
-```
-
-```bash
-curl -X POST http://localhost:8080/mcpconfig.v1.ConfigService/Convert \
-  -d '{"in":"~/.cursor/mcp.json","out":"~/.codex/config.toml"}'
-```
-
-All three interfaces come from the same protobuf definition via Invariant Protocol.
+Config conversion is available through the local CLI and MCP over stdio.
+Converted files are saved with owner-only permissions.
 
 ## Example
 
@@ -296,3 +286,10 @@ If the new client has a field that doesn't exist in the IR, add it as a typed fi
 ## License
 
 Apache 2.0
+
+
+The converter merges and atomically replaces a regular destination file,
+with permissions restricted to its owner. For a symlink-managed client
+configuration, point the converter at the managed regular file using that
+client's usual filename, or convert to a regular file with that name in a
+separate directory and let the configuration manager install it.

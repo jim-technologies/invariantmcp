@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -75,6 +76,7 @@ func TestConvert(t *testing.T) {
 				t.Fatal("expected at least 1 server")
 			}
 
+			assertPrivateOutput(t, outPath)
 			got, err := os.ReadFile(outPath)
 			if err != nil {
 				t.Fatalf("read output: %v", err)
@@ -104,6 +106,32 @@ func TestConvertUnknownPath(t *testing.T) {
 	}
 }
 
+func TestConvertRejectsDestinationSymlink(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "managed.json")
+	original := []byte("{\"mcpServers\":{}}\n")
+	if err := os.WriteFile(target, original, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out := filepath.Join(dir, "mcp.json")
+	if err := os.Symlink(target, out); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	_, err := (&ConfigService{}).Convert(context.Background(), &pb.ConvertRequest{
+		In:  filepath.Join("testdata", "cursor", "mcp.json"),
+		Out: out,
+	})
+	if err == nil || !strings.Contains(err.Error(), "destination must be a regular file") {
+		t.Fatalf("Convert() error = %v, want destination symlink rejection", err)
+	}
+	if link, err := os.Readlink(out); err != nil || link != target {
+		t.Fatalf("destination symlink changed: %s, %v", link, err)
+	}
+	if content, err := os.ReadFile(target); err != nil || string(content) != string(original) {
+		t.Fatalf("managed target changed: %v", err)
+	}
+}
+
 func TestConvertMergesExistingTarget(t *testing.T) {
 	svc := &ConfigService{}
 	inPath := filepath.Join("testdata", "cursor", "mcp.json")
@@ -121,6 +149,10 @@ func TestConvertMergesExistingTarget(t *testing.T) {
 		t.Fatalf("write existing target fixture: %v", err)
 	}
 
+	if err := os.Chmod(outPath, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
 	resp, err := svc.Convert(context.Background(), &pb.ConvertRequest{
 		In:  inPath,
 		Out: outPath,
@@ -132,6 +164,7 @@ func TestConvertMergesExistingTarget(t *testing.T) {
 		t.Fatalf("Convert() server count = %d, want 3", resp.ServerCount)
 	}
 
+	assertPrivateOutput(t, outPath)
 	got, err := os.ReadFile(outPath)
 	if err != nil {
 		t.Fatalf("read merged output: %v", err)
@@ -207,5 +240,88 @@ func TestAdapterForPath(t *testing.T) {
 				t.Errorf("adapterForPath(%q) = %q, want %q", tt.path, a.ID(), tt.want)
 			}
 		})
+	}
+}
+
+func assertPrivateOutput(t *testing.T, path string) {
+	t.Helper()
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if mode := info.Mode().Perm(); mode != 0o600 {
+		t.Errorf("output permissions = %#o, want 0600", mode)
+	}
+}
+
+func TestConcurrentConversionsPreserveEveryMerge(t *testing.T) {
+	const conversions = 12
+	out := filepath.Join(t.TempDir(), "mcp.json")
+	var inputs []string
+	for i := range conversions {
+		in := filepath.Join(t.TempDir(), "mcp.json")
+		data := fmt.Appendf(nil, `{"mcpServers":{"fixture-%d":{"command":"echo"}}}`, i)
+		if err := os.WriteFile(in, data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		inputs = append(inputs, in)
+	}
+	start := make(chan struct{})
+	results := make(chan error, conversions)
+	for _, in := range inputs {
+		go func() {
+			<-start
+			_, err := (&ConfigService{}).Convert(t.Context(), &pb.ConvertRequest{In: in, Out: out})
+			results <- err
+		}()
+	}
+	close(start)
+	for range conversions {
+		if err := <-results; err != nil {
+			t.Fatal(err)
+		}
+	}
+	output, err := os.ReadFile(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := (&cursorAdapter{}).Import(output)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cfg.Servers) != conversions {
+		t.Fatalf("got %d merged servers, want %d", len(cfg.Servers), conversions)
+	}
+	assertPrivateOutput(t, out)
+}
+
+func TestPublishRejectsDestinationReplacedDuringMerge(t *testing.T) {
+	dir, err := os.OpenRoot(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dir.Close()
+	const dest = "mcp.json"
+	if err := dir.WriteFile(dest, []byte("original"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	original, err := dir.Lstat(dest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := dir.Rename(dest, "previous"); err != nil {
+		t.Fatal(err)
+	}
+	if err := dir.WriteFile(dest, []byte("replacement"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, snapshot := range []os.FileInfo{original, nil} {
+		if err := writePrivateOutput(dir, dest, []byte("merged"), snapshot); err == nil {
+			t.Fatal("published over the replacement")
+		}
+	}
+	data, err := dir.ReadFile(dest)
+	if err != nil || string(data) != "replacement" {
+		t.Fatal("replacement was modified")
 	}
 }
