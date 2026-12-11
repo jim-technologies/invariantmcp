@@ -93,9 +93,14 @@ Add to your AI client's MCP config:
 
 Your AI agent can then call `ConfigService.Convert` to translate configs between clients.
 
-On POSIX systems, config conversion is available through the local CLI and MCP
-over stdio and saves files with owner-only permissions. Windows requests are
-refused before any files are read or written. Run the converter on Linux or macOS.
+Config conversion is available through the local CLI and MCP over stdio.
+On POSIX, converted files are created with mode 0600. Windows conversion is
+off by default because output can inherit directory ACLs and replacing a file
+can weaken its existing ACL. Set
+`INVARIANTMCP_ALLOW_UNSAFE_WINDOWS_CONVERSION=1` in the converter process
+environment to enable the previous Windows file behavior. The converter warns
+on stderr before file I/O. Use a private destination directory and verify the
+converted file's ACL.
 
 ## Example
 

@@ -1,7 +1,6 @@
 schema-version = "1.12.0"
 
 [install]
-# Bootstrap the pinned toolchain below until the Flox catalog carries it.
 go = { pkg-path = "go_1_27", version = "1.27.4", pkg-group = "go" }
 
 # The proto slice of the gate is `buf lint`. Pinning it keeps a catalog bump
@@ -24,7 +23,7 @@ gnused = { pkg-path = "gnused", pkg-group = "repo-tools" }
 gnugrep = { pkg-path = "gnugrep", pkg-group = "repo-tools" }
 
 [vars]
-GOTOOLCHAIN = "go1.27.5"
+GOTOOLCHAIN = "local"
 GOFLAGS = "-mod=readonly"
 GOENV = "off"
 

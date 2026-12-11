@@ -14,10 +14,11 @@
   Keep plans stable, validate explicitly before publishing, and reject hidden Make prefixes and CI failure masking.
   Run full validation before publishing the Git tag through `make release`.
 
-- Update the Go toolchain and the selected x/net dependency set.
+- Build offline with Flox Go 1.27.4 and x/net v0.64.0.
 
 - Retire the HTTP projection, protect local destination replacement and merges
-  on POSIX, and refuse conversions on Windows.
+  on POSIX, and require an explicit opt-in and stderr warning for Windows
+  conversions.
 
 - Run module verification and dependency advisory checks in the audit.
 
