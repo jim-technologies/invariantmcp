@@ -43,16 +43,19 @@ func openPrivateRelativeFile(root *os.Root, name string, access, disposition uin
 	}
 	defer dir.Close()
 	dirHandle := windows.Handle(dir.Fd())
-	supportsPersistentACLs := func() (bool, error) {
-		var flags uint32
-		err := windows.GetVolumeInformationByHandle(dirHandle, nil, 0, nil, nil, &flags, nil, 0)
-		return flags&windows.FILE_PERSISTENT_ACLS != 0, err
-	}
-	return createWindowsPrivateFile(currentWindowsUserSID, windows.SecurityDescriptorFromString, supportsPersistentACLs, func(sd *windows.SECURITY_DESCRIPTOR) (*os.File, error) {
+	return createWindowsPrivateFile(currentWindowsUserSID, windows.SecurityDescriptorFromString, func() (bool, error) {
+		return windowsVolumeSupportsACLs(dirHandle)
+	}, func(sd *windows.SECURITY_DESCRIPTOR) (*os.File, error) {
 		security := windows.SecurityAttributes{SecurityDescriptor: sd}
 		security.Length = uint32(unsafe.Sizeof(security))
 		return openRelativeFile(dirHandle, name, access, disposition, &security)
 	})
+}
+
+func windowsVolumeSupportsACLs(dir windows.Handle) (bool, error) {
+	var flags uint32
+	err := windows.GetVolumeInformationByHandle(dir, nil, 0, nil, nil, &flags, nil, 0)
+	return flags&windows.FILE_PERSISTENT_ACLS != 0, err
 }
 
 func currentWindowsUserSID() (string, error) {
@@ -96,45 +99,20 @@ func openRelativeFile(dir windows.Handle, name string, access, disposition uint3
 	default:
 		return nil, err
 	}
+	return regularWindowsFile(handle, name)
+}
+
+func regularWindowsFile(handle windows.Handle, name string) (*os.File, error) {
 	var info windows.ByHandleFileInformation
 	if err := windows.GetFileInformationByHandle(handle, &info); err != nil {
 		windows.CloseHandle(handle)
 		return nil, err
 	}
-	if info.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+	if info.FileAttributes&(windows.FILE_ATTRIBUTE_REPARSE_POINT|windows.FILE_ATTRIBUTE_DIRECTORY) != 0 {
 		windows.CloseHandle(handle)
 		return nil, fmt.Errorf("destination must be a regular file, not a symlink or reparse point")
 	}
 	return os.NewFile(uintptr(handle), name), nil
-}
-
-func replaceDestination(root *os.Root, temp, name string, original os.FileInfo) error {
-	if err := recheckWindowsDestination(root, name, original); err != nil {
-		return err
-	}
-	return root.Rename(temp, name)
-}
-
-func recheckWindowsDestination(root *os.Root, name string, original os.FileInfo) error {
-	file, err := openDestination(root, name)
-	if err != nil {
-		return fmt.Errorf("recheck destination: %w", err)
-	}
-	defer file.Close()
-	current, err := file.Stat()
-	if err != nil {
-		return fmt.Errorf("stat destination during recheck: %w", err)
-	}
-	if err := checkDestinationUnchanged(original, current); err != nil {
-		return err
-	}
-	return checkWindowsReplacement(currentWindowsUserSID, func() (windowsDACL, error) {
-		sd, err := windows.GetSecurityInfo(windows.Handle(file.Fd()), windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION)
-		if err != nil {
-			return windowsDACL{}, err
-		}
-		return windowsDACLFromDescriptor(sd)
-	})
 }
 
 func windowsDACLFromDescriptor(sd *windows.SECURITY_DESCRIPTOR) (windowsDACL, error) {
@@ -164,6 +142,7 @@ func windowsDACLFromDescriptor(sd *windows.SECURITY_DESCRIPTOR) (windowsDACL, er
 		entry := windowsACE{
 			allow:       ace.Header.AceType == windows.ACCESS_ALLOWED_ACE_TYPE,
 			inheritOnly: ace.Header.AceFlags&windows.INHERIT_ONLY_ACE != 0,
+			inherited:   ace.Header.AceFlags&windows.INHERITED_ACE != 0,
 		}
 		if entry.allow {
 			sid := (*windows.SID)(unsafe.Pointer(&ace.SidStart))

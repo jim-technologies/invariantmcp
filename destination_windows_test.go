@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -64,6 +65,10 @@ func TestWindowsOpenRefusesCreationWithoutSecurity(t *testing.T) {
 		_, err := openRelativeFile(windows.InvalidHandle, "fixture", windows.GENERIC_WRITE, windows.FILE_CREATE, security)
 		if err == nil || !strings.Contains(err.Error(), "without a security descriptor") {
 			t.Fatalf("openRelativeFile = %v, want security descriptor refusal", err)
+		}
+		_, err = openTransactedFile(windows.InvalidHandle, "fixture", windows.GENERIC_WRITE, 0, windows.CREATE_NEW, 0, security)
+		if err == nil || !strings.Contains(err.Error(), "without a security descriptor") {
+			t.Fatalf("openTransactedFile = %v, want security descriptor refusal", err)
 		}
 	}
 }
@@ -148,6 +153,101 @@ func TestWindowsPublishRefusesACLChangedDuringMerge(t *testing.T) {
 	entries, err := os.ReadDir(dir)
 	if err != nil || len(entries) != 2 {
 		t.Fatalf("unexpected entries after refusal: %v, %v", entries, err)
+	}
+}
+
+func TestWindowsReplacementTransaction(t *testing.T) {
+	for _, withACLWriter := range []bool{false, true} {
+		name := "rollback retains the verified destination"
+		if withACLWriter {
+			name = "blocks a competing DACL write"
+		}
+		t.Run(name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "mcp.json")
+			const content = "original destination"
+			if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			initial, err := os.Open(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			original, err := initial.Stat()
+			initial.Close()
+			if err != nil {
+				t.Fatal(err)
+			}
+			var editor windows.Handle
+			if withACLWriter {
+				path16, err := windows.UTF16PtrFromString(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				editor, err = windows.CreateFile(path16, windows.WRITE_DAC,
+					windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE,
+					nil, windows.OPEN_EXISTING, 0, 0)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer windows.CloseHandle(editor)
+			}
+			tx, err := beginWindowsFileTransaction()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() {
+				if tx != windows.InvalidHandle {
+					windows.CloseHandle(tx)
+				}
+			}()
+			verified, err := openWindowsReplacementTarget(tx, path)
+			switch {
+			case withACLWriter && (errors.Is(err, windows.ERROR_SHARING_VIOLATION) ||
+				errors.Is(err, windows.ERROR_TRANSACTIONAL_CONFLICT)):
+				t.Logf("competing handle blocked replacement open: %v", err)
+			case err != nil:
+				t.Fatal(err)
+			default:
+				defer verified.Close()
+				if withACLWriter {
+					_, err := readWindowsFileDACL(verified)
+					if err != nil {
+						t.Fatal(err)
+					}
+					sid, err := currentWindowsUserSID()
+					if err != nil {
+						t.Fatal(err)
+					}
+					sd, err := windows.SecurityDescriptorFromString("D:P(A;;0x1f01df;;;" + sid + ")")
+					if err != nil {
+						t.Fatal(err)
+					}
+					dacl, _, err := sd.DACL()
+					if err != nil {
+						t.Fatal(err)
+					}
+					err = windows.SetSecurityInfo(editor, windows.SE_FILE_OBJECT,
+						windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION, nil, nil, dacl, nil)
+					if !errors.Is(err, windows.ERROR_SHARING_VIOLATION) && !errors.Is(err, windows.ERROR_TRANSACTIONAL_CONFLICT) {
+						t.Fatalf("SetSecurityInfo during replacement = %v, want sharing or transaction conflict", err)
+					}
+				}
+				if err := verified.Close(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := windows.CloseHandle(tx); err != nil {
+				t.Fatal(err)
+			}
+			tx = windows.InvalidHandle
+			current, err := os.Stat(path)
+			if err != nil || !os.SameFile(original, current) {
+				t.Fatalf("rollback did not preserve destination identity: %v", err)
+			}
+			if data, err := os.ReadFile(path); err != nil || string(data) != content {
+				t.Fatalf("rollback changed destination contents: %v", err)
+			}
+		})
 	}
 }
 

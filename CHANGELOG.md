@@ -18,7 +18,10 @@
 
 - Retire the HTTP projection and protect local destination replacement and
   merges. Enable Windows conversion by default with a protected per-user DACL
-  at file creation and refuse replacements that could widen access.
+  at file creation. Replace existing files in an NTFS transaction that
+  checks and retires the destination through the same handle and publishes
+  the protected output atomically. Refuse replacement without transaction
+  support.
 
 - Run module verification and dependency advisory checks in the audit.
 

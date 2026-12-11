@@ -152,3 +152,112 @@ func TestCheckWindowsReplacementFailsClosed(t *testing.T) {
 		t.Fatalf("unexpected DACL read error: %v", err)
 	}
 }
+
+func TestReplaceVerifiedWindowsFile(t *testing.T) {
+	failure := errors.New("injected Windows replacement failure")
+	for _, tt := range []struct {
+		name  string
+		want  string
+		calls []string
+	}{
+		{name: "uses verified handle after DACL changes", calls: []string{"open", "SID", "read", "replace"}},
+		{name: "open fails", want: "recheck destination", calls: []string{"open"}},
+		{name: "stat fails", want: "stat destination", calls: []string{"open"}},
+		{name: "file changed", want: "destination changed", calls: []string{"open"}},
+		{name: "SID lookup fails", want: "look up current Windows user SID", calls: []string{"open", "SID"}},
+		{name: "DACL query fails", want: "read destination Windows DACL", calls: []string{"open", "SID", "read"}},
+		{name: "DACL tightens after open", want: "refuse to replace destination", calls: []string{"open", "SID", "read"}},
+		{name: "replace fails", want: "injected Windows replacement failure", calls: []string{"open", "SID", "read", "replace"}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := t.TempDir()
+			file, err := os.CreateTemp(dir, "verified")
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { file.Close() })
+			original, err := file.Stat()
+			if err != nil {
+				t.Fatal(err)
+			}
+			// Model both an ACL change on the opened object and a different
+			// object at the destination name after the check. The publisher
+			// may only retire the exact object whose DACL it checked.
+			byName := file
+			dacl := windowsDACL{unrestricted: true}
+			var verified *os.File
+			var calls []string
+			err = replaceVerifiedWindowsFile(original, func() (*os.File, error) {
+				calls = append(calls, "open")
+				switch tt.name {
+				case "open fails":
+					return nil, failure
+				case "stat fails":
+					if err := file.Close(); err != nil {
+						t.Fatal(err)
+					}
+				case "file changed":
+					if _, err := file.WriteString("changed contents"); err != nil {
+						t.Fatal(err)
+					}
+				}
+				return file, nil
+			}, func() (string, error) {
+				calls = append(calls, "SID")
+				switch tt.name {
+				case "SID lookup fails":
+					return "", failure
+				case "DACL tightens after open":
+					dacl = windowsDACL{}
+				}
+				return testWindowsSID, nil
+			}, func(opened *os.File) (windowsDACL, error) {
+				calls = append(calls, "read")
+				if tt.name == "DACL query fails" {
+					return windowsDACL{}, failure
+				}
+				if opened != file {
+					t.Fatal("read the DACL from a different handle")
+				}
+				verified = opened
+				snapshot := dacl
+				if tt.name == "uses verified handle after DACL changes" {
+					dacl = windowsDACL{}
+					byName, err = os.CreateTemp(dir, "new-destination")
+					if err != nil {
+						t.Fatal(err)
+					}
+					t.Cleanup(func() { byName.Close() })
+				}
+				return snapshot, nil
+			}, func(opened *os.File) error {
+				calls = append(calls, "replace")
+				if opened != verified {
+					t.Fatal("replacement used a different handle from the DACL check")
+				}
+				if _, err := opened.Stat(); err != nil {
+					t.Fatalf("replacement received a closed handle: %v", err)
+				}
+				if tt.name == "uses verified handle after DACL changes" &&
+					(byName == opened || dacl.unrestricted) {
+					t.Fatal("the fake did not change the destination during replacement")
+				}
+				if tt.name == "replace fails" {
+					return failure
+				}
+				return nil
+			})
+			if tt.want == "" && err != nil || tt.want != "" && (err == nil || !strings.Contains(err.Error(), tt.want)) {
+				t.Fatalf("replacement returned %v, want %q", err, tt.want)
+			}
+			if !reflect.DeepEqual(calls, tt.calls) {
+				t.Fatalf("calls = %v, want %v", calls, tt.calls)
+			}
+			if tt.name != "open fails" {
+				if _, err := file.Stat(); !errors.Is(err, os.ErrClosed) {
+					t.Fatalf("destination handle still open: %v", err)
+				}
+			}
+		})
+	}
+}

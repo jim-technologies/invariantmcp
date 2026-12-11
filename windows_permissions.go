@@ -64,8 +64,37 @@ type windowsDACL struct {
 type windowsACE struct {
 	allow       bool
 	inheritOnly bool
+	inherited   bool
 	sid         string
 	mask        uint32
+}
+
+func replaceVerifiedWindowsFile(
+	original os.FileInfo,
+	open func() (*os.File, error),
+	lookupSID func() (string, error),
+	readDACL func(*os.File) (windowsDACL, error),
+	replace func(*os.File) error,
+) error {
+	file, err := open()
+	if err != nil {
+		return fmt.Errorf("recheck destination: %w", err)
+	}
+	defer file.Close()
+	current, err := file.Stat()
+	if err != nil {
+		return fmt.Errorf("stat destination during recheck: %w", err)
+	}
+	if err := checkDestinationUnchanged(original, current); err != nil {
+		return err
+	}
+	err = checkWindowsReplacement(lookupSID, func() (windowsDACL, error) {
+		return readDACL(file)
+	})
+	if err != nil {
+		return err
+	}
+	return replace(file)
 }
 
 func checkWindowsReplacement(lookupSID func() (string, error), readDACL func() (windowsDACL, error)) error {

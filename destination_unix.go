@@ -52,13 +52,15 @@ func createPrivateOutput(root *os.Root, name string) (*os.File, error) {
 	return root.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 }
 
-func replaceDestination(root *os.Root, temp, name string, original os.FileInfo) error {
-	current, err := root.Lstat(name)
-	if err != nil {
-		return fmt.Errorf("recheck destination: %w", err)
-	}
-	if err := checkDestinationUnchanged(original, current); err != nil {
-		return err
-	}
-	return root.Rename(temp, name)
+func replaceDestination(root *os.Root, name string, content []byte, original os.FileInfo) error {
+	return withPrivateOutput(root, content, func(temp string) error {
+		current, err := root.Lstat(name)
+		if err != nil {
+			return fmt.Errorf("recheck destination: %w", err)
+		}
+		if err := checkDestinationUnchanged(original, current); err != nil {
+			return err
+		}
+		return root.Rename(temp, name)
+	})
 }

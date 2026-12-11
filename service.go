@@ -106,6 +106,16 @@ func exportOrMergeTarget(dir *os.Root, name string, adapter Adapter, source *Uni
 }
 
 func writePrivateOutput(dir *os.Root, name string, content []byte, original os.FileInfo) error {
+	if original != nil {
+		return replaceDestination(dir, name, content, original)
+	}
+	return withPrivateOutput(dir, content, func(temp string) error {
+		// Publish a newly created destination only while its name is still free.
+		return dir.Link(temp, name)
+	})
+}
+
+func withPrivateOutput(dir *os.Root, content []byte, publish func(string) error) error {
 	temp := ".invariantmcp-" + rand.Text()
 	file, err := createPrivateOutput(dir, temp)
 	if err != nil {
@@ -119,11 +129,7 @@ func writePrivateOutput(dir *os.Root, name string, content []byte, original os.F
 	if writeErr != nil {
 		return writeErr
 	}
-	if original == nil {
-		// Publish a newly created destination only while its name is still free.
-		return dir.Link(temp, name)
-	}
-	return replaceDestination(dir, temp, name, original)
+	return publish(temp)
 }
 
 func checkDestinationUnchanged(original, current os.FileInfo) error {
