@@ -18,10 +18,11 @@
 
 - Retire the HTTP projection and protect local destination replacement and
   merges. Enable Windows conversion by default with a protected per-user DACL
-  at file creation. Require a protected owner-only parent for replacement and
+  at file creation. Require a protected owner-only parent for Windows writes and
   hold it open without delete sharing. Flush the protected staging file and
-  publish it with a directory-relative `FileRenameInfoEx` rename after rechecking
-  the directory and destination security descriptors.
+  recheck the directory and destination security descriptors before replacement.
+  Use `FileRenameInfoEx` with a verified `MoveFileEx` fallback and report handle
+  close failures.
 
 - Run module verification and dependency advisory checks in the audit.
 

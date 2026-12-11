@@ -2,7 +2,7 @@ package main
 
 import (
 	"context"
-	"crypto/rand"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -15,7 +15,7 @@ import (
 // ConfigService implements the mcpconfig.v1.ConfigService RPCs.
 type ConfigService struct{}
 
-func (s *ConfigService) Convert(_ context.Context, req *pb.ConvertRequest) (*pb.ConvertResponse, error) {
+func (s *ConfigService) Convert(_ context.Context, req *pb.ConvertRequest) (response *pb.ConvertResponse, err error) {
 	inPath := expandHome(req.In)
 	outPath := expandHome(req.Out)
 
@@ -44,13 +44,19 @@ func (s *ConfigService) Convert(_ context.Context, req *pb.ConvertRequest) (*pb.
 	if err != nil {
 		return nil, fmt.Errorf("open target directory for %s: %w", outPath, err)
 	}
-	defer dir.Close()
+	defer func() {
+		joinCloseError(&err, "close target directory", dir.Close())
+		if err != nil && response != nil {
+			err = fmt.Errorf("output %s was published: %w", outPath, err)
+			response = nil
+		}
+	}()
 	name := filepath.Base(outPath)
 	lock, err := lockDestination(dir)
 	if err != nil {
 		return nil, fmt.Errorf("lock target directory for %s: %w", outPath, err)
 	}
-	defer lock.Close()
+	defer func() { joinCloseError(&err, "close target directory lock", lock.Close()) }()
 	out, count, original, err := exportOrMergeTarget(dir, name, to, cfg)
 	if err != nil {
 		return nil, fmt.Errorf("target %s: %w", outPath, err)
@@ -74,7 +80,7 @@ func expandHome(path string) string {
 	return path
 }
 
-func exportOrMergeTarget(dir *os.Root, name string, adapter Adapter, source *UniversalConfig) ([]byte, int, os.FileInfo, error) {
+func exportOrMergeTarget(dir *os.Root, name string, adapter Adapter, source *UniversalConfig) (_ []byte, _ int, _ os.FileInfo, err error) {
 	file, err := openDestination(dir, name)
 	if os.IsNotExist(err) {
 		out, err := adapter.Export(source)
@@ -86,7 +92,7 @@ func exportOrMergeTarget(dir *os.Root, name string, adapter Adapter, source *Uni
 	if err != nil {
 		return nil, 0, nil, err
 	}
-	defer file.Close()
+	defer func() { joinCloseError(&err, "close destination after reading", file.Close()) }()
 	opened, err := file.Stat()
 	if err != nil {
 		return nil, 0, nil, err
@@ -109,27 +115,13 @@ func writePrivateOutput(dir *os.Root, name string, content []byte, original os.F
 	if original != nil {
 		return replaceDestination(dir, name, content, original)
 	}
-	return withPrivateOutput(dir, content, func(temp string) error {
-		// Publish a newly created destination only while its name is still free.
-		return dir.Link(temp, name)
-	})
+	return createDestination(dir, name, content)
 }
 
-func withPrivateOutput(dir *os.Root, content []byte, publish func(string) error) error {
-	temp := ".invariantmcp-" + rand.Text()
-	file, err := createPrivateOutput(dir, temp)
-	if err != nil {
-		return err
+func joinCloseError(err *error, operation string, closeErr error) {
+	if closeErr != nil {
+		*err = errors.Join(*err, fmt.Errorf("%s: %w", operation, closeErr))
 	}
-	defer dir.Remove(temp)
-	_, writeErr := file.Write(content)
-	if err := file.Close(); err != nil && writeErr == nil {
-		return err
-	}
-	if writeErr != nil {
-		return writeErr
-	}
-	return publish(temp)
 }
 
 func checkDestinationUnchanged(original, current os.FileInfo) error {

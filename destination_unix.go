@@ -3,6 +3,7 @@
 package main
 
 import (
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"os"
@@ -48,8 +49,28 @@ func openDestination(root *os.Root, name string) (*os.File, error) {
 	return os.NewFile(uintptr(fd), name), nil
 }
 
-func createPrivateOutput(root *os.Root, name string) (*os.File, error) {
-	return root.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+func createDestination(root *os.Root, name string, content []byte) error {
+	return withPrivateOutput(root, content, func(temp string) error {
+		// Publish a newly created destination only while its name is still free.
+		return root.Link(temp, name)
+	})
+}
+
+func withPrivateOutput(dir *os.Root, content []byte, publish func(string) error) error {
+	temp := ".invariantmcp-" + rand.Text()
+	file, err := dir.OpenFile(temp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return err
+	}
+	defer dir.Remove(temp)
+	_, writeErr := file.Write(content)
+	if err := file.Close(); err != nil && writeErr == nil {
+		return err
+	}
+	if writeErr != nil {
+		return writeErr
+	}
+	return publish(temp)
 }
 
 func replaceDestination(root *os.Root, name string, content []byte, original os.FileInfo) error {

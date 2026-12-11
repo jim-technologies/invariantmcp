@@ -2,9 +2,11 @@ package main
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"reflect"
 	"strings"
+	"syscall"
 	"testing"
 )
 
@@ -168,6 +170,7 @@ func TestReplaceVerifiedWindowsFile(t *testing.T) {
 		{name: "DACL query fails", want: "read destination Windows DACL", calls: []string{"open", "SID", "read"}},
 		{name: "DACL tightens after open", want: "refuse to replace destination", calls: []string{"open", "SID", "read"}},
 		{name: "replace fails", want: "injected Windows replacement failure", calls: []string{"open", "SID", "read", "replace"}},
+		{name: "close fails after replace", want: "close Windows destination", calls: []string{"open", "SID", "read", "replace"}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			dir := t.TempDir()
@@ -230,7 +233,7 @@ func TestReplaceVerifiedWindowsFile(t *testing.T) {
 					t.Cleanup(func() { byName.Close() })
 				}
 				return snapshot, nil
-			}, func(opened *os.File) error {
+			}, func(opened *os.File, _ func() error) error {
 				calls = append(calls, "replace")
 				if opened != verified {
 					t.Fatal("replacement used a different handle from the DACL check")
@@ -244,6 +247,9 @@ func TestReplaceVerifiedWindowsFile(t *testing.T) {
 				}
 				if tt.name == "replace fails" {
 					return failure
+				}
+				if tt.name == "close fails after replace" {
+					return opened.Close()
 				}
 				return nil
 			})
@@ -273,7 +279,6 @@ func TestCheckWindowsReplacementParent(t *testing.T) {
 		{name: "system write", ace: windowsACE{allow: true, sid: "S-1-5-18", mask: windowsFileAllAccess}},
 		{name: "administrators write", ace: windowsACE{allow: true, sid: "S-1-5-32-544", mask: windowsFileAllAccess}},
 		{name: "administrator owner", owner: "S-1-5-32-544", ace: windowsACE{allow: true, sid: testWindowsSID, mask: windowsFileAllAccess}},
-		{name: "outsider read", ace: windowsACE{allow: true, sid: outsider, mask: 0x00120089}},
 		{name: "outsider deny", ace: windowsACE{deny: true, sid: outsider, mask: windowsFileAllAccess}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -291,6 +296,7 @@ func TestCheckWindowsReplacementParent(t *testing.T) {
 		name string
 		mask uint32
 	}{
+		{"read", 0x00120089},
 		{"add file", 0x00000002}, {"add subdirectory", 0x00000004},
 		{"delete child", 0x00000040}, {"write attributes", 0x00000100},
 		{"delete", 0x00010000}, {"write DACL", 0x00040000}, {"write owner", 0x00080000},
@@ -300,7 +306,7 @@ func TestCheckWindowsReplacementParent(t *testing.T) {
 			security := windowsFileSecurity{owner: testWindowsSID, protected: true,
 				dacl: windowsDACL{entries: []windowsACE{{allow: true, sid: outsider, mask: tt.mask}}}}
 			if err := checkWindowsParent(security, testWindowsSID); err == nil {
-				t.Fatal("allowed mutation rights for an outsider")
+				t.Fatal("allowed an access grant for an outsider")
 			}
 		})
 	}
@@ -335,6 +341,7 @@ func TestReplaceInWindowsDirectory(t *testing.T) {
 		calls string
 	}{
 		{"publishes flushed stage with the verified parent open", "", "", "open read create verify sync target read publish"},
+		{"first write with a private parent", "", "", "open read create verify sync read publish"},
 		{"invalid child name", "", "invalid Windows replacement file name", ""},
 		{"open error", "open", directory, "open"},
 		{"initial ACL read error", "read", directory, "open read"},
@@ -350,6 +357,9 @@ func TestReplaceInWindowsDirectory(t *testing.T) {
 		{"parent changes to another valid ACL after verification", "", "security descriptor changed", "open read create verify sync target read discard"},
 		{"rename error", "publish", "injected", "open read create verify sync target read publish discard"},
 		{"cleanup error", "discard", "discard Windows replacement file", "open read create verify sync target read publish discard"},
+		{"staging close fails after publication", "stage close", "close Windows replacement file", "open read create verify sync target read publish"},
+		{"parent close fails after publication", "parent close", "close Windows replacement directory", "open read create verify sync target read publish"},
+		{"target close fails after publication", "target close", "close Windows destination", "open read create verify sync target read publish"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -438,7 +448,7 @@ func TestReplaceInWindowsDirectory(t *testing.T) {
 					}
 					return nil
 				},
-				withTarget: func(file *os.File, publish func() error) error {
+				withTarget: func(file *os.File, publish windowsTargetAction) error {
 					calls = append(calls, "target")
 					assertOpen(file, parent)
 					switch tt.name {
@@ -452,21 +462,37 @@ func TestReplaceInWindowsDirectory(t *testing.T) {
 					if tt.fail == "target" {
 						return failure
 					}
-					return publish()
+					err := publish(nil, nil)
+					if err == nil && tt.fail == "target close" {
+						return fmt.Errorf("close Windows destination: %w", os.ErrClosed)
+					}
+					return err
 				},
-				publish: func(staged, directory *os.File) error {
+				publish: func(staged, directory, _ *os.File, _ func() error) (bool, error) {
 					calls = append(calls, "publish")
 					assertOpen(staged, stage)
 					assertOpen(directory, parent)
 					if tt.fail == "publish" || tt.fail == "discard" {
-						return failure
+						return false, failure
 					}
-					return nil
+					switch tt.fail {
+					case "stage close":
+						return true, staged.Close()
+					case "parent close":
+						return true, directory.Close()
+					}
+					return true, nil
 				},
+			}
+			if tt.name == "first write with a private parent" {
+				ops.withTarget = nil
 			}
 			err := replaceInWindowsDirectory(directory, "mcp.json", testWindowsSID, []byte(content), ops)
 			if tt.want == "" && err != nil || tt.want != "" && (err == nil || !strings.Contains(err.Error(), tt.want)) {
 				t.Fatalf("replace = %v, want %q", err, tt.want)
+			}
+			if strings.HasSuffix(tt.fail, " close") && (!errors.Is(err, os.ErrClosed) || !strings.Contains(err.Error(), "output was published")) {
+				t.Fatalf("post-publication close returned %v", err)
 			}
 			if got := strings.Join(calls, " "); got != tt.calls {
 				t.Fatalf("operations = %q, want %q", got, tt.calls)
@@ -477,6 +503,85 @@ func TestReplaceInWindowsDirectory(t *testing.T) {
 						t.Fatalf("leaked file handle %q: %v", file.Name(), err)
 					}
 				}
+			}
+		})
+	}
+}
+
+func TestCheckWindowsMovePath(t *testing.T) {
+	const outsider = "S-1-5-11"
+	for _, tt := range []struct {
+		name, owner string
+		mask        uint32
+		inheritOnly bool
+		allow       bool
+	}{
+		{name: "outsider owner", owner: outsider},
+		{name: "outsider can add a directory", mask: 0x4, allow: true},
+		{name: "inherit-only grant", mask: windowsFileAllAccess, inheritOnly: true, allow: true},
+		{name: "outsider can set attributes", mask: 0x100},
+		{name: "outsider can set extended attributes", mask: 0x10},
+		{name: "outsider can delete children", mask: 0x40},
+		{name: "outsider can change DACL", mask: 0x40000},
+		{name: "outsider can change owner", mask: 0x80000},
+		{name: "outsider has generic write", mask: 0x40000000},
+		{name: "outsider has generic all", mask: 0x10000000},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			owner := tt.owner
+			if owner == "" {
+				owner = testWindowsSID
+			}
+			security := windowsFileSecurity{owner: owner, dacl: windowsDACL{entries: []windowsACE{
+				{allow: true, sid: outsider, mask: tt.mask, inheritOnly: tt.inheritOnly},
+			}}}
+			if err := checkWindowsMovePath(security, testWindowsSID); (err == nil) != tt.allow {
+				t.Fatalf("checkWindowsMovePath = %v, want allow = %v", err, tt.allow)
+			}
+		})
+	}
+}
+
+func TestRenameWindowsReplacement(t *testing.T) {
+	moveFailure := errors.New("MoveFileEx failed")
+	for _, tt := range []struct {
+		name        string
+		exError     error
+		moveError   error
+		wantMove    bool
+		wantPublish bool
+	}{
+		{name: "Ex success", wantPublish: true},
+		{name: "invalid function", exError: syscall.Errno(1), wantMove: true, wantPublish: true},
+		{name: "not supported", exError: syscall.Errno(50), wantMove: true, wantPublish: true},
+		{name: "invalid parameter", exError: syscall.Errno(87), wantMove: true, wantPublish: true},
+		{name: "not implemented", exError: syscall.Errno(120), wantMove: true, wantPublish: true},
+		{name: "invalid level", exError: syscall.Errno(124), wantMove: true, wantPublish: true},
+		{name: "access denied", exError: syscall.Errno(5)},
+		{name: "sharing violation", exError: syscall.Errno(32)},
+		{name: "compatibility rename fails", exError: syscall.Errno(50), moveError: moveFailure, wantMove: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var calls []string
+			published, err := renameWindowsReplacement(func() error {
+				calls = append(calls, "ex")
+				if tt.exError != nil {
+					return fmt.Errorf("rename: %w", tt.exError)
+				}
+				return nil
+			}, func() (bool, error) {
+				calls = append(calls, "move")
+				return tt.moveError == nil, tt.moveError
+			})
+			wantCalls := []string{"ex"}
+			if tt.wantMove {
+				wantCalls = append(wantCalls, "move")
+			}
+			if !reflect.DeepEqual(calls, wantCalls) || published != tt.wantPublish || (err == nil) != tt.wantPublish {
+				t.Fatalf("rename = (%t, %v), calls = %v, want published = %t with calls %v", published, err, calls, tt.wantPublish, wantCalls)
+			}
+			if !published && !errors.Is(err, tt.exError) || tt.moveError != nil && !errors.Is(err, tt.moveError) {
+				t.Fatalf("rename lost an API error: %v", err)
 			}
 		})
 	}

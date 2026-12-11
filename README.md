@@ -98,23 +98,90 @@ On POSIX, converted files are created with mode 0600. On Windows, the converter
 creates files with a protected DACL granting full access only to the current
 user's SID. The destination filesystem must support persistent ACLs.
 
-For replacement, the converter opens the destination directory without following
-a final-component reparse point and holds it open without delete sharing. The
-directory must have a protected DACL. The current user, SYSTEM and local
-Administrators are the only principals allowed to own the directory or have
-mutation rights there. The converter reports the directory path if this check
-fails. It also checks that the existing file already grants the user SID full
-access and that only trusted principals can control its DACL.
+### Windows destination permissions
 
-The converter creates and flushes a protected staging file relative to the open
-directory and publishes it with a handle-relative `FileRenameInfoEx` rename.
-Replacement requires filesystem and OS support for this rename class. The
-converter holds the existing file open through the rename and checks security
-descriptors again before publishing. It trusts SYSTEM and local Administrators
-to enforce and maintain the directory's access policy. Windows share modes do
-not revoke ACL-write access on handles opened earlier. The converter refuses
-changes visible at its last descriptor check. A pre-existing untrusted ACL-write
-handle can still change policy between that check and the rename.
+For first writes and replacements, the converter opens the destination directory
+without following a final-component reparse point and checks its identity,
+owner, and DACL through that handle. The directory must have a protected DACL
+granting access only to the current user, SYSTEM, and local Administrators. One
+of those principals must own the directory. Configure the directory permissions
+before converting. The error identifies the directory when this check fails.
+
+The converter gives each staging file its explicit, protected, current-user-only
+DACL at creation through `SECURITY_ATTRIBUTES`. It flushes the file and rechecks
+the directory descriptor before publication. For replacement, it checks that
+the existing file already grants the current user full access and that only
+trusted principals can control its DACL. It then renames the staging file through
+its handle with `FileRenameInfoEx`, using `REPLACE_IF_EXISTS` and POSIX semantics.
+An unavailable Ex class triggers `MoveFileEx` with `MOVEFILE_REPLACE_EXISTING |
+MOVEFILE_WRITE_THROUGH`. This compatibility path requires a local volume GUID
+path whose directories can be held open without delete sharing and verified
+against untrusted path changes. It verifies the resolved parent identity and
+checks for untrusted write access on the target before closing the target for
+the legacy rename. A close failure returns an error. If the rename already
+published the output, the error reports that outcome.
+
+The Windows threat model trusts SYSTEM and local Administrators and excludes
+handles other principals opened before the directory became owner-only.
+Windows does not revoke access already granted to an open handle. After
+restricting a directory, close those handles or restart the processes that
+hold them before running the converter.
+
+### Verify on native NTFS
+
+Run from this checkout on a Windows host that supports `FileRenameInfoEx`.
+Use local NTFS, native Go 1.27.4, and a populated Go module cache. The commands
+put the fixtures under the current user's profile on local NTFS. The directories
+along that path must allow the current user to read their security descriptors
+and reserve path changes for the current user, SYSTEM, or local Administrators.
+
+```powershell
+$env:GOENV = 'off'
+$env:GOFLAGS = '-mod=readonly'
+$env:GOTOOLCHAIN = 'local'
+$env:GOPROXY = 'off'
+$goVersion = go version
+if ($LASTEXITCODE -ne 0 -or $goVersion -notmatch '^go version go1\.27\.4 windows/(amd64|arm64)$') {
+    throw 'Use native Go 1.27.4'
+}
+$checkoutVolume = Get-Volume -FilePath (Join-Path $PWD.Path 'go.mod') -ErrorAction Stop
+$scratch = New-Item -ItemType Directory -Path (Join-Path $env:USERPROFILE ('invariantmcp-ntfs-' + [guid]::NewGuid())) -ErrorAction Stop
+$previousTemp = $env:TEMP
+$previousTmp = $env:TMP
+try {
+    $scratchVolume = Get-Volume -FilePath $scratch.FullName -ErrorAction Stop
+    if ($checkoutVolume.FileSystem -ne 'NTFS' -or $scratchVolume.FileSystem -ne 'NTFS') {
+        throw 'Use local NTFS for the checkout and fixtures'
+    }
+    $env:TEMP = $scratch.FullName
+    $env:TMP = $scratch.FullName
+    go test -count=1 -v -run '^(TestWindowsPrivateDescriptorRoundTrip|TestWindowsReplacementDescriptors|TestWindowsOpenRefusesCreationWithoutSecurity|TestConvertWindowsByDefault|TestWindowsPublishRefusesACLChangedDuringMerge|TestWindowsReplacementDirectory|TestWindowsFirstWriteRequiresPrivateDirectory|TestWindowsNativeReplacement|TestRenameWindowsReplacement|TestReplaceVerifiedWindowsFile|TestReplaceInWindowsDirectory)$' .
+    if ($LASTEXITCODE -ne 0) { throw 'Native NTFS tests failed' }
+} finally {
+    $env:TEMP = $previousTemp
+    $env:TMP = $previousTmp
+    Remove-Item -LiteralPath $scratch.FullName -Recurse -Force
+}
+```
+
+Expect `PASS` for every selected test and subtest.
+
+- First creation and replacement publish the expected bytes. The destination
+  owner is the current user and its protected DACL has exactly one explicit
+  full-access ACE for that user. Both native rename paths publish a new file
+  identity, leaving the output and `.invariantmcp.lock` only. The `MoveFileEx`
+  subtest injects an unavailable Ex class and calls the real fallback.
+- The DELETE open succeeds before the verified parent opens and after it closes.
+  With that parent as the sole directory handle, the open returns
+  `ERROR_SHARING_VIOLATION`.
+- A junction parent and an outsider read grant each refuse the first write before
+  creating an output or lock. An initially writable parent, a parent DACL change
+  observed at recheck, a tightened target DACL, and an occupied rename destination
+  all refuse publication. Existing content remains in place and staging files
+  are removed. The target identity and applicable DACL are preserved.
+- The fake rename tests verify that access and sharing errors return directly.
+  The fake close tests verify failure at each of the three handle closes and
+  that cleanup preserves the published output after a successful rename.
 
 ## Example
 

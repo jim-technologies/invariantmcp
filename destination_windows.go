@@ -11,13 +11,33 @@ import (
 func lockDestination(root *os.Root) (*os.File, error) {
 	// Windows byte-range locks require a file. Preserve this inode for later
 	// converters so a waiter and a new process always lock the same file.
-	lock, err := openPrivateRelativeFile(root, ".invariantmcp.lock", windows.GENERIC_READ|windows.GENERIC_WRITE, windows.FILE_OPEN_IF)
+	user, err := windowsUserSID(currentWindowsUserSID)
 	if err != nil {
+		return nil, err
+	}
+	parent, err := openWindowsReplacementParent(root)
+	if err != nil {
+		return nil, err
+	}
+	security, err := readWindowsParentSecurity(parent)
+	if err == nil {
+		err = checkWindowsParent(security, user)
+	}
+	var lock *os.File
+	if err == nil {
+		lock, err = createWindowsPrivateRelativeFile(parent, ".invariantmcp.lock", user,
+			windows.GENERIC_READ|windows.GENERIC_WRITE, windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE, windows.FILE_OPEN_IF)
+	}
+	joinCloseError(&err, "close Windows lock directory", parent.Close())
+	if err != nil {
+		if lock != nil {
+			joinCloseError(&err, "close Windows destination lock", lock.Close())
+		}
 		return nil, err
 	}
 	var rangeStart windows.Overlapped
 	if err := windows.LockFileEx(windows.Handle(lock.Fd()), windows.LOCKFILE_EXCLUSIVE_LOCK, 0, 1, 0, &rangeStart); err != nil {
-		lock.Close()
+		joinCloseError(&err, "close Windows destination lock", lock.Close())
 		return nil, err
 	}
 	return lock, nil
@@ -28,27 +48,29 @@ func openDestination(root *os.Root, name string) (*os.File, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer dir.Close()
-	return openRelativeFile(windows.Handle(dir.Fd()), name, windows.GENERIC_READ, windows.FILE_OPEN, nil)
-}
-
-func createPrivateOutput(root *os.Root, name string) (*os.File, error) {
-	return openPrivateRelativeFile(root, name, windows.GENERIC_WRITE, windows.FILE_CREATE)
-}
-
-func openPrivateRelativeFile(root *os.Root, name string, access, disposition uint32) (*os.File, error) {
-	dir, err := root.Open(".")
-	if err != nil {
+	file, err := openRelativeFile(windows.Handle(dir.Fd()), name, windows.GENERIC_READ, windows.FILE_OPEN, nil)
+	if closeErr := dir.Close(); closeErr != nil {
+		joinCloseError(&err, "close Windows destination directory", closeErr)
+		if file != nil {
+			joinCloseError(&err, "close Windows destination", file.Close())
+		}
 		return nil, err
 	}
-	defer dir.Close()
+	return file, err
+}
+
+func createWindowsPrivateRelativeFile(dir *os.File, name, user string, access, share, disposition uint32) (*os.File, error) {
 	dirHandle := windows.Handle(dir.Fd())
-	return createWindowsPrivateFile(currentWindowsUserSID, windows.SecurityDescriptorFromString, func() (bool, error) {
+	return createWindowsPrivateFile(func() (string, error) { return user, nil }, windows.SecurityDescriptorFromString, func() (bool, error) {
 		return windowsVolumeSupportsACLs(dirHandle)
 	}, func(sd *windows.SECURITY_DESCRIPTOR) (*os.File, error) {
 		security := windows.SecurityAttributes{SecurityDescriptor: sd}
 		security.Length = uint32(unsafe.Sizeof(security))
-		return openRelativeFile(dirHandle, name, access, disposition, &security)
+		handle, err := openWindowsRelativeHandle(dirHandle, name, access, share, disposition, &security)
+		if err != nil {
+			return nil, err
+		}
+		return regularWindowsFile(handle, name)
 	})
 }
 
@@ -113,12 +135,13 @@ func openWindowsRelativeHandle(dir windows.Handle, name string, access, share, d
 func regularWindowsFile(handle windows.Handle, name string) (*os.File, error) {
 	var info windows.ByHandleFileInformation
 	if err := windows.GetFileInformationByHandle(handle, &info); err != nil {
-		windows.CloseHandle(handle)
+		joinCloseError(&err, "close Windows file", windows.CloseHandle(handle))
 		return nil, err
 	}
 	if info.FileAttributes&(windows.FILE_ATTRIBUTE_REPARSE_POINT|windows.FILE_ATTRIBUTE_DIRECTORY) != 0 {
-		windows.CloseHandle(handle)
-		return nil, fmt.Errorf("destination must be a regular file, not a symlink or reparse point")
+		err := fmt.Errorf("destination must be a regular file, not a symlink or reparse point")
+		joinCloseError(&err, "close Windows file", windows.CloseHandle(handle))
+		return nil, err
 	}
 	return os.NewFile(uintptr(handle), name), nil
 }
