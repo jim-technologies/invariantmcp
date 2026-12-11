@@ -160,7 +160,7 @@ func TestReplaceVerifiedWindowsFile(t *testing.T) {
 		want  string
 		calls []string
 	}{
-		{name: "uses verified handle after DACL changes", calls: []string{"open", "SID", "read", "replace"}},
+		{name: "passes the verified handle to the callback", calls: []string{"open", "SID", "read", "replace"}},
 		{name: "open fails", want: "recheck destination", calls: []string{"open"}},
 		{name: "stat fails", want: "stat destination", calls: []string{"open"}},
 		{name: "file changed", want: "destination changed", calls: []string{"open"}},
@@ -181,8 +181,8 @@ func TestReplaceVerifiedWindowsFile(t *testing.T) {
 				t.Fatal(err)
 			}
 			// Model both an ACL change on the opened object and a different
-			// object at the destination name after the check. The publisher
-			// may only retire the exact object whose DACL it checked.
+			// object at the destination name after the check. The callback
+			// must get the object whose DACL was read.
 			byName := file
 			dacl := windowsDACL{unrestricted: true}
 			var verified *os.File
@@ -221,7 +221,7 @@ func TestReplaceVerifiedWindowsFile(t *testing.T) {
 				}
 				verified = opened
 				snapshot := dacl
-				if tt.name == "uses verified handle after DACL changes" {
+				if tt.name == "passes the verified handle to the callback" {
 					dacl = windowsDACL{}
 					byName, err = os.CreateTemp(dir, "new-destination")
 					if err != nil {
@@ -238,7 +238,7 @@ func TestReplaceVerifiedWindowsFile(t *testing.T) {
 				if _, err := opened.Stat(); err != nil {
 					t.Fatalf("replacement received a closed handle: %v", err)
 				}
-				if tt.name == "uses verified handle after DACL changes" &&
+				if tt.name == "passes the verified handle to the callback" &&
 					(byName == opened || dacl.unrestricted) {
 					t.Fatal("the fake did not change the destination during replacement")
 				}
@@ -257,6 +257,252 @@ func TestReplaceVerifiedWindowsFile(t *testing.T) {
 				if _, err := file.Stat(); !errors.Is(err, os.ErrClosed) {
 					t.Fatalf("destination handle still open: %v", err)
 				}
+			}
+		})
+	}
+}
+
+func TestCheckWindowsReplacementParent(t *testing.T) {
+	const outsider = "S-1-5-11"
+	for _, tt := range []struct {
+		name  string
+		owner string
+		ace   windowsACE
+	}{
+		{name: "user write", ace: windowsACE{allow: true, sid: testWindowsSID, mask: windowsFileAllAccess}},
+		{name: "system write", ace: windowsACE{allow: true, sid: "S-1-5-18", mask: windowsFileAllAccess}},
+		{name: "administrators write", ace: windowsACE{allow: true, sid: "S-1-5-32-544", mask: windowsFileAllAccess}},
+		{name: "administrator owner", owner: "S-1-5-32-544", ace: windowsACE{allow: true, sid: testWindowsSID, mask: windowsFileAllAccess}},
+		{name: "outsider read", ace: windowsACE{allow: true, sid: outsider, mask: 0x00120089}},
+		{name: "outsider deny", ace: windowsACE{deny: true, sid: outsider, mask: windowsFileAllAccess}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			owner := tt.owner
+			if owner == "" {
+				owner = testWindowsSID
+			}
+			security := windowsFileSecurity{owner: owner, protected: true, dacl: windowsDACL{entries: []windowsACE{tt.ace}}}
+			if err := checkWindowsParent(security, testWindowsSID); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+	for _, tt := range []struct {
+		name string
+		mask uint32
+	}{
+		{"add file", 0x00000002}, {"add subdirectory", 0x00000004},
+		{"delete child", 0x00000040}, {"write attributes", 0x00000100},
+		{"delete", 0x00010000}, {"write DACL", 0x00040000}, {"write owner", 0x00080000},
+		{"generic all", 0x10000000}, {"generic write", 0x40000000},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			security := windowsFileSecurity{owner: testWindowsSID, protected: true,
+				dacl: windowsDACL{entries: []windowsACE{{allow: true, sid: outsider, mask: tt.mask}}}}
+			if err := checkWindowsParent(security, testWindowsSID); err == nil {
+				t.Fatal("allowed mutation rights for an outsider")
+			}
+		})
+	}
+	for _, name := range []string{"unprotected DACL", "null DACL", "untrusted owner", "unknown ACE"} {
+		t.Run(name, func(t *testing.T) {
+			security := windowsFileSecurity{owner: testWindowsSID, protected: true}
+			switch name {
+			case "unprotected DACL":
+				security.protected = false
+			case "null DACL":
+				security.dacl.unrestricted = true
+			case "untrusted owner":
+				security.owner = outsider
+			case "unknown ACE":
+				security.dacl.entries = []windowsACE{{}}
+			}
+			if err := checkWindowsParent(security, testWindowsSID); err == nil {
+				t.Fatal("allowed an unverifiable parent descriptor")
+			}
+		})
+	}
+}
+
+func TestReplaceInWindowsDirectory(t *testing.T) {
+	const directory = "private fixture directory"
+	const content = "merged content"
+	failure := errors.New("injected replacement failure")
+	tests := []struct {
+		name  string
+		fail  string
+		want  string
+		calls string
+	}{
+		{"publishes flushed stage with the verified parent open", "", "", "open read create verify sync target read publish"},
+		{"invalid child name", "", "invalid Windows replacement file name", ""},
+		{"open error", "open", directory, "open"},
+		{"initial ACL read error", "read", directory, "open read"},
+		{"untrusted parent", "", directory, "open read"},
+		{"stage create error", "create", "injected", "open read create"},
+		{"stage ACL error", "verify", "verify protected", "open read create verify discard"},
+		{"stage write error", "", "write Windows replacement", "open read create verify discard"},
+		{"flush error", "sync", "flush Windows replacement", "open read create verify sync discard"},
+		{"target error", "target", "injected", "open read create verify sync target discard"},
+		{"late ACL read error", "reread", directory, "open read create verify sync target read discard"},
+		{"parent grants write after verification", "", directory, "open read create verify sync target read discard"},
+		{"parent protection changes after verification", "", directory, "open read create verify sync target read discard"},
+		{"parent changes to another valid ACL after verification", "", "security descriptor changed", "open read create verify sync target read discard"},
+		{"rename error", "publish", "injected", "open read create verify sync target read publish discard"},
+		{"cleanup error", "discard", "discard Windows replacement file", "open read create verify sync target read publish discard"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			path := t.TempDir()
+			var parent, stage *os.File
+			var calls []string
+			if tt.name == "invalid child name" {
+				err := replaceInWindowsDirectory(directory, "../mcp.json", testWindowsSID, nil, windowsDirectoryReplacement{})
+				if err == nil || !strings.Contains(err.Error(), tt.want) {
+					t.Fatalf("replace = %v, want %q", err, tt.want)
+				}
+				return
+			}
+			assertOpen := func(got, want *os.File) {
+				t.Helper()
+				if got == nil || got != want {
+					t.Fatal("operation used a different file handle")
+				}
+				if _, err := got.Stat(); err != nil {
+					t.Fatalf("expected an open handle: %v", err)
+				}
+			}
+			current := windowsFileSecurity{owner: testWindowsSID, protected: true, sddl: "initial descriptor"}
+			writable := windowsDACL{entries: []windowsACE{{allow: true, sid: "S-1-1-0", mask: 0x2}}}
+			if tt.name == "untrusted parent" {
+				current.dacl = writable
+			}
+			ops := windowsDirectoryReplacement{
+				openParent: func() (*os.File, error) {
+					calls = append(calls, "open")
+					if tt.fail == "open" {
+						return nil, failure
+					}
+					var err error
+					parent, err = os.Open(path)
+					return parent, err
+				},
+				readParent: func(file *os.File) (windowsFileSecurity, error) {
+					calls = append(calls, "read")
+					assertOpen(file, parent)
+					if tt.fail == "read" || (tt.fail == "reread" && len(calls) > 2) {
+						return windowsFileSecurity{}, failure
+					}
+					return current, nil
+				},
+				createStage: func(file *os.File) (*os.File, error) {
+					calls = append(calls, "create")
+					assertOpen(file, parent)
+					if tt.fail == "create" {
+						return nil, failure
+					}
+					var err error
+					if tt.name == "stage write error" {
+						stage, err = os.Open(path)
+					} else {
+						stage, err = os.CreateTemp(path, "stage")
+					}
+					return stage, err
+				},
+				verifyStage: func(file *os.File) error {
+					calls = append(calls, "verify")
+					assertOpen(file, stage)
+					if tt.fail == "verify" {
+						return failure
+					}
+					return nil
+				},
+				syncStage: func(file *os.File) error {
+					calls = append(calls, "sync")
+					assertOpen(file, stage)
+					got := make([]byte, len(content))
+					if _, err := file.ReadAt(got, 0); err != nil || string(got) != content {
+						t.Fatalf("flush received unfilled stage: %q, %v", got, err)
+					}
+					if tt.fail == "sync" {
+						return failure
+					}
+					return nil
+				},
+				discardStage: func(file *os.File) error {
+					calls = append(calls, "discard")
+					assertOpen(parent, parent)
+					assertOpen(file, stage)
+					if tt.fail == "discard" {
+						return failure
+					}
+					return nil
+				},
+				withTarget: func(file *os.File, publish func() error) error {
+					calls = append(calls, "target")
+					assertOpen(file, parent)
+					switch tt.name {
+					case "parent grants write after verification":
+						current.dacl = writable
+					case "parent protection changes after verification":
+						current.protected = false
+					case "parent changes to another valid ACL after verification":
+						current.sddl = "different valid descriptor"
+					}
+					if tt.fail == "target" {
+						return failure
+					}
+					return publish()
+				},
+				publish: func(staged, directory *os.File) error {
+					calls = append(calls, "publish")
+					assertOpen(staged, stage)
+					assertOpen(directory, parent)
+					if tt.fail == "publish" || tt.fail == "discard" {
+						return failure
+					}
+					return nil
+				},
+			}
+			err := replaceInWindowsDirectory(directory, "mcp.json", testWindowsSID, []byte(content), ops)
+			if tt.want == "" && err != nil || tt.want != "" && (err == nil || !strings.Contains(err.Error(), tt.want)) {
+				t.Fatalf("replace = %v, want %q", err, tt.want)
+			}
+			if got := strings.Join(calls, " "); got != tt.calls {
+				t.Fatalf("operations = %q, want %q", got, tt.calls)
+			}
+			for _, file := range []*os.File{stage, parent} {
+				if file != nil {
+					if _, err := file.Stat(); !errors.Is(err, os.ErrClosed) {
+						t.Fatalf("leaked file handle %q: %v", file.Name(), err)
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestCheckWindowsTargetTrust(t *testing.T) {
+	const outsider = "S-1-5-11"
+	for _, tt := range []struct {
+		name     string
+		owner    string
+		mask     uint32
+		allow    bool
+		nullDACL bool
+	}{
+		{name: "outsider cannot write ACL", owner: testWindowsSID, mask: 0x2, allow: true},
+		{name: "outsider can write ACL", owner: testWindowsSID, mask: 0x40000},
+		{name: "outsider can change owner", owner: testWindowsSID, mask: 0x80000},
+		{name: "outsider has generic all", owner: testWindowsSID, mask: 0x10000000},
+		{name: "outsider is owner", owner: outsider},
+		{name: "unrestricted DACL", owner: testWindowsSID, nullDACL: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			security := windowsFileSecurity{owner: tt.owner, dacl: windowsDACL{unrestricted: tt.nullDACL,
+				entries: []windowsACE{{allow: true, sid: outsider, mask: tt.mask}}}}
+			if err := checkWindowsTargetTrust(security, testWindowsSID); (err == nil) != tt.allow {
+				t.Fatalf("checkWindowsTargetTrust = %v, want allow = %v", err, tt.allow)
 			}
 		})
 	}

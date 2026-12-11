@@ -66,23 +66,23 @@ func TestWindowsOpenRefusesCreationWithoutSecurity(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), "without a security descriptor") {
 			t.Fatalf("openRelativeFile = %v, want security descriptor refusal", err)
 		}
-		_, err = openTransactedFile(windows.InvalidHandle, "fixture", windows.GENERIC_WRITE, 0, windows.CREATE_NEW, 0, security)
-		if err == nil || !strings.Contains(err.Error(), "without a security descriptor") {
-			t.Fatalf("openTransactedFile = %v, want security descriptor refusal", err)
-		}
 	}
 }
 
 func TestConvertWindowsByDefault(t *testing.T) {
-	dir := t.TempDir()
+	dir, sid := privateWindowsTestDirectory(t)
 	target := filepath.Join(dir, "mcp.json")
-	request := &pb.ConvertRequest{In: filepath.Join("testdata", "cursor", "mcp.json"), Out: target}
-	sid, err := currentWindowsUserSID()
-	if err != nil {
+	secondInput := filepath.Join(t.TempDir(), "mcp.json")
+	if err := os.WriteFile(secondInput, []byte(`{"mcpServers":{"c987-native-fixture":{"command":"fixture"}}}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	var original os.FileInfo
 	for _, step := range []string{"create", "replace"} {
 		t.Run(step, func(t *testing.T) {
+			request := &pb.ConvertRequest{In: filepath.Join("testdata", "cursor", "mcp.json"), Out: target}
+			if step == "replace" {
+				request.In = secondInput
+			}
 			result, err := (&ConfigService{}).Convert(t.Context(), request)
 			if err != nil || result.GetServerCount() == 0 {
 				t.Fatalf("Convert() = %v, %v", result, err)
@@ -94,12 +94,31 @@ func TestConvertWindowsByDefault(t *testing.T) {
 				}
 				assertWindowsPrivateDescriptor(t, sd, sid)
 			}
+			info, err := os.Stat(target)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if step == "create" {
+				original = info
+			} else {
+				if os.SameFile(original, info) {
+					t.Fatal("merge did not publish a new file")
+				}
+				data, err := os.ReadFile(target)
+				if err != nil || !strings.Contains(string(data), "c987-native-fixture") {
+					t.Fatalf("replacement did not contain the merged input: %v", err)
+				}
+			}
+			entries, err := os.ReadDir(dir)
+			if err != nil || len(entries) != 2 {
+				t.Fatalf("unexpected entries after %s: %v, %v", step, entries, err)
+			}
 		})
 	}
 }
 
 func TestWindowsPublishRefusesACLChangedDuringMerge(t *testing.T) {
-	dir := t.TempDir()
+	dir, sid := privateWindowsTestDirectory(t)
 	target := filepath.Join(dir, "mcp.json")
 	req := &pb.ConvertRequest{In: filepath.Join("testdata", "cursor", "mcp.json"), Out: target}
 	if _, err := (&ConfigService{}).Convert(t.Context(), req); err != nil {
@@ -120,10 +139,6 @@ func TestWindowsPublishRefusesACLChangedDuringMerge(t *testing.T) {
 	}
 	original, err := existing.Stat()
 	existing.Close()
-	if err != nil {
-		t.Fatal(err)
-	}
-	sid, err := currentWindowsUserSID()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -156,99 +171,152 @@ func TestWindowsPublishRefusesACLChangedDuringMerge(t *testing.T) {
 	}
 }
 
-func TestWindowsReplacementTransaction(t *testing.T) {
-	for _, withACLWriter := range []bool{false, true} {
-		name := "rollback retains the verified destination"
-		if withACLWriter {
-			name = "blocks a competing DACL write"
-		}
+func TestWindowsReplacementDirectory(t *testing.T) {
+	for _, name := range []string{"protected parent rejects DELETE opens", "initially writable parent", "parent DACL changes before rename", "rename fails"} {
 		t.Run(name, func(t *testing.T) {
-			path := filepath.Join(t.TempDir(), "mcp.json")
-			const content = "original destination"
-			if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+			dir, user := privateWindowsTestDirectory(t)
+			path := filepath.Join(dir, "mcp.json")
+			req := &pb.ConvertRequest{In: filepath.Join("testdata", "cursor", "mcp.json"), Out: path}
+			if _, err := (&ConfigService{}).Convert(t.Context(), req); err != nil {
 				t.Fatal(err)
 			}
-			initial, err := os.Open(path)
+			content, err := os.ReadFile(path)
 			if err != nil {
 				t.Fatal(err)
 			}
-			original, err := initial.Stat()
-			initial.Close()
+			original, err := os.Stat(path)
 			if err != nil {
 				t.Fatal(err)
 			}
-			var editor windows.Handle
-			if withACLWriter {
-				path16, err := windows.UTF16PtrFromString(path)
+			before, err := windows.GetNamedSecurityInfo(path, windows.SE_FILE_OBJECT,
+				windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION)
+			if err != nil {
+				t.Fatal(err)
+			}
+			root, err := os.OpenRoot(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer root.Close()
+			ops := windowsReplacementOperations(root, "mcp.json", user, original)
+
+			if name == "protected parent rejects DELETE opens" {
+				parent, err := ops.openParent()
 				if err != nil {
 					t.Fatal(err)
 				}
-				editor, err = windows.CreateFile(path16, windows.WRITE_DAC,
-					windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE,
-					nil, windows.OPEN_EXISTING, 0, 0)
+				defer parent.Close()
+				other, err := openWindowsTestDirectory(dir, windows.DELETE)
+				if err == nil {
+					windows.CloseHandle(other)
+				}
+				if !errors.Is(err, windows.ERROR_SHARING_VIOLATION) {
+					t.Fatalf("parent DELETE open = %v, want sharing violation", err)
+				}
+				return
+			}
+
+			want := dir
+			switch name {
+			case "initially writable parent":
+				setWindowsTestDirectoryDACL(t, dir, "D:P(A;;FA;;;"+user+")(A;;0x2;;;WD)")
+			case "parent DACL changes before rename":
+				editor, err := openWindowsTestDirectory(dir, windows.WRITE_DAC)
 				if err != nil {
 					t.Fatal(err)
 				}
 				defer windows.CloseHandle(editor)
-			}
-			tx, err := beginWindowsFileTransaction()
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer func() {
-				if tx != windows.InvalidHandle {
-					windows.CloseHandle(tx)
+				withTarget := ops.withTarget
+				ops.withTarget = func(parent *os.File, publish func() error) error {
+					return withTarget(parent, func() error {
+						dacl := windowsTestDACL(t, "D:P(A;;FA;;;"+user+")(A;;0x2;;;WD)")
+						if err := windows.SetSecurityInfo(editor, windows.SE_FILE_OBJECT,
+							windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION, nil, nil, dacl, nil); err != nil {
+							t.Fatalf("change parent DACL through existing WRITE_DAC handle: %v", err)
+						}
+						return publish()
+					})
 				}
-			}()
-			verified, err := openWindowsReplacementTarget(tx, path)
-			switch {
-			case withACLWriter && (errors.Is(err, windows.ERROR_SHARING_VIOLATION) ||
-				errors.Is(err, windows.ERROR_TRANSACTIONAL_CONFLICT)):
-				t.Logf("competing handle blocked replacement open: %v", err)
-			case err != nil:
-				t.Fatal(err)
-			default:
-				defer verified.Close()
-				if withACLWriter {
-					_, err := readWindowsFileDACL(verified)
-					if err != nil {
-						t.Fatal(err)
-					}
-					sid, err := currentWindowsUserSID()
-					if err != nil {
-						t.Fatal(err)
-					}
-					sd, err := windows.SecurityDescriptorFromString("D:P(A;;0x1f01df;;;" + sid + ")")
-					if err != nil {
-						t.Fatal(err)
-					}
-					dacl, _, err := sd.DACL()
-					if err != nil {
-						t.Fatal(err)
-					}
-					err = windows.SetSecurityInfo(editor, windows.SE_FILE_OBJECT,
-						windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION, nil, nil, dacl, nil)
-					if !errors.Is(err, windows.ERROR_SHARING_VIOLATION) && !errors.Is(err, windows.ERROR_TRANSACTIONAL_CONFLICT) {
-						t.Fatalf("SetSecurityInfo during replacement = %v, want sharing or transaction conflict", err)
-					}
+			case "rename fails":
+				want = "rename Windows replacement file"
+				ops.publish = func(stage, parent *os.File) error {
+					// Force the actual rename API to refuse an occupied directory name.
+					return publishWindowsStage(stage, parent, "occupied")
 				}
-				if err := verified.Close(); err != nil {
+				if err := os.Mkdir(filepath.Join(dir, "occupied"), 0o700); err != nil {
 					t.Fatal(err)
 				}
 			}
-			if err := windows.CloseHandle(tx); err != nil {
-				t.Fatal(err)
+			err = replaceInWindowsDirectory(dir, "mcp.json", user, []byte("replacement"), ops)
+			if err == nil || !strings.Contains(err.Error(), want) {
+				t.Fatalf("replacement = %v, want %q", err, want)
 			}
-			tx = windows.InvalidHandle
 			current, err := os.Stat(path)
 			if err != nil || !os.SameFile(original, current) {
-				t.Fatalf("rollback did not preserve destination identity: %v", err)
+				t.Fatalf("refusal changed destination identity: %v", err)
 			}
-			if data, err := os.ReadFile(path); err != nil || string(data) != content {
-				t.Fatalf("rollback changed destination contents: %v", err)
+			if after, err := os.ReadFile(path); err != nil || string(after) != string(content) {
+				t.Fatalf("refusal changed destination contents: %v", err)
+			}
+			after, err := windows.GetNamedSecurityInfo(path, windows.SE_FILE_OBJECT,
+				windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION)
+			if err != nil || before.String() != after.String() {
+				t.Fatalf("refusal changed destination security descriptor: %v", err)
+			}
+			entries, err := os.ReadDir(dir)
+			if name == "rename fails" {
+				if rmErr := os.Remove(filepath.Join(dir, "occupied")); rmErr != nil {
+					t.Fatal(rmErr)
+				}
+				entries, err = os.ReadDir(dir)
+			}
+			if err != nil || len(entries) != 2 || entries[0].Name() != ".invariantmcp.lock" || entries[1].Name() != "mcp.json" {
+				t.Fatalf("unexpected directory entries after refusal: %v, %v", entries, err)
 			}
 		})
 	}
+}
+
+func privateWindowsTestDirectory(t *testing.T) (dir, user string) {
+	t.Helper()
+	dir = t.TempDir()
+	user, err := currentWindowsUserSID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	setWindowsTestDirectoryDACL(t, dir, "D:P(A;;FA;;;"+user+")(A;;FA;;;SY)(A;;FA;;;BA)")
+	return dir, user
+}
+
+func windowsTestDACL(t *testing.T, sddl string) *windows.ACL {
+	t.Helper()
+	sd, err := windows.SecurityDescriptorFromString(sddl)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dacl, _, err := sd.DACL()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return dacl
+}
+
+func setWindowsTestDirectoryDACL(t *testing.T, path, sddl string) {
+	t.Helper()
+	dacl := windowsTestDACL(t, sddl)
+	if err := windows.SetNamedSecurityInfo(path, windows.SE_FILE_OBJECT,
+		windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION, nil, nil, dacl, nil); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func openWindowsTestDirectory(path string, access uint32) (windows.Handle, error) {
+	name, err := windows.UTF16PtrFromString(path)
+	if err != nil {
+		return windows.InvalidHandle, err
+	}
+	return windows.CreateFile(name, access, windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE,
+		nil, windows.OPEN_EXISTING, windows.FILE_FLAG_BACKUP_SEMANTICS|windows.FILE_FLAG_OPEN_REPARSE_POINT, 0)
 }
 
 func assertWindowsPrivateDescriptor(t *testing.T, sd *windows.SECURITY_DESCRIPTOR, sid string) {

@@ -70,12 +70,20 @@ func currentWindowsUserSID() (string, error) {
 }
 
 func openRelativeFile(dir windows.Handle, name string, access, disposition uint32, security *windows.SecurityAttributes) (*os.File, error) {
+	handle, err := openWindowsRelativeHandle(dir, name, access, windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE, disposition, security)
+	if err != nil {
+		return nil, err
+	}
+	return regularWindowsFile(handle, name)
+}
+
+func openWindowsRelativeHandle(dir windows.Handle, name string, access, share, disposition uint32, security *windows.SecurityAttributes) (windows.Handle, error) {
 	if disposition != windows.FILE_OPEN && (security == nil || security.SecurityDescriptor == nil) {
-		return nil, fmt.Errorf("refuse Windows file creation without a security descriptor")
+		return windows.InvalidHandle, fmt.Errorf("refuse Windows file creation without a security descriptor")
 	}
 	path, err := windows.NewNTUnicodeString(name)
 	if err != nil {
-		return nil, err
+		return windows.InvalidHandle, err
 	}
 	var attributes windows.OBJECT_ATTRIBUTES
 	attributes.Length = uint32(unsafe.Sizeof(attributes))
@@ -90,16 +98,16 @@ func openRelativeFile(dir windows.Handle, name string, access, disposition uint3
 	var handle windows.Handle
 	var status windows.IO_STATUS_BLOCK
 	err = windows.NtCreateFile(&handle, access|windows.SYNCHRONIZE, &attributes, &status, nil,
-		windows.FILE_ATTRIBUTE_NORMAL, windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE,
+		windows.FILE_ATTRIBUTE_NORMAL, share,
 		disposition, windows.FILE_OPEN_REPARSE_POINT|windows.FILE_NON_DIRECTORY_FILE|windows.FILE_SYNCHRONOUS_IO_NONALERT, 0, 0)
 	switch err {
 	case windows.STATUS_OBJECT_NAME_NOT_FOUND, windows.STATUS_OBJECT_PATH_NOT_FOUND:
-		return nil, &os.PathError{Op: "open", Path: name, Err: os.ErrNotExist}
+		return windows.InvalidHandle, &os.PathError{Op: "open", Path: name, Err: os.ErrNotExist}
 	case nil:
 	default:
-		return nil, err
+		return windows.InvalidHandle, err
 	}
-	return regularWindowsFile(handle, name)
+	return handle, nil
 }
 
 func regularWindowsFile(handle windows.Handle, name string) (*os.File, error) {
@@ -141,6 +149,7 @@ func windowsDACLFromDescriptor(sd *windows.SECURITY_DESCRIPTOR) (windowsDACL, er
 		}
 		entry := windowsACE{
 			allow:       ace.Header.AceType == windows.ACCESS_ALLOWED_ACE_TYPE,
+			deny:        ace.Header.AceType == windows.ACCESS_DENIED_ACE_TYPE,
 			inheritOnly: ace.Header.AceFlags&windows.INHERIT_ONLY_ACE != 0,
 			inherited:   ace.Header.AceFlags&windows.INHERITED_ACE != 0,
 		}

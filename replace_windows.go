@@ -5,217 +5,204 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
 )
 
-var (
-	ktm                  = windows.NewLazySystemDLL("ktmw32.dll")
-	createTransaction    = ktm.NewProc("CreateTransaction")
-	commitTransaction    = ktm.NewProc("CommitTransaction")
-	createFileTransacted = windows.NewLazySystemDLL("kernel32.dll").NewProc("CreateFileTransactedW")
-)
-
 func replaceDestination(root *os.Root, name string, content []byte, original os.FileInfo) error {
-	dir, err := root.Open(".")
+	user, err := windowsUserSID(currentWindowsUserSID)
 	if err != nil {
 		return err
 	}
-	defer dir.Close()
-	dirInfo, err := dir.Stat()
-	if err != nil {
-		return err
-	}
-	path, err := windowsVolumePath(windows.Handle(dir.Fd()))
-	if err != nil {
-		return fmt.Errorf("resolve Windows destination directory: %w", err)
-	}
+	return replaceInWindowsDirectory(root.Name(), name, user, content, windowsReplacementOperations(root, name, user, original))
+}
 
-	// FileRenameInfo only accepts a source handle and a destination name.
-	// Use TxF to remove the verified destination by handle and publish the
-	// source to the freed name in one commit. Closing an uncommitted
-	// transaction rolls back both namespace changes.
-	tx, err := beginWindowsFileTransaction()
-	if err != nil {
-		return err
-	}
-	defer windows.CloseHandle(tx)
-
-	tempPath := filepath.Join(path, ".invariantmcp-"+rand.Text())
-	stage, err := createWindowsPrivateFile(currentWindowsUserSID, windows.SecurityDescriptorFromString,
-		func() (bool, error) {
-			return windowsVolumeSupportsACLs(windows.Handle(dir.Fd()))
-		},
-		func(sd *windows.SECURITY_DESCRIPTOR) (*os.File, error) {
-			security := windows.SecurityAttributes{SecurityDescriptor: sd}
-			security.Length = uint32(unsafe.Sizeof(security))
-			file, err := openTransactedFile(tx, tempPath, windows.GENERIC_WRITE|windows.READ_CONTROL|windows.DELETE,
-				0, windows.CREATE_NEW, 0, &security)
-			if err != nil {
-				return nil, err
+func windowsReplacementOperations(root *os.Root, name, user string, original os.FileInfo) windowsDirectoryReplacement {
+	return windowsDirectoryReplacement{
+		openParent: func() (*os.File, error) { return openWindowsReplacementParent(root) },
+		readParent: func(parent *os.File) (windowsFileSecurity, error) {
+			if err := checkWindowsDirectory(windows.Handle(parent.Fd())); err != nil {
+				return windowsFileSecurity{}, err
 			}
-			return regularWindowsFile(file, tempPath)
-		})
+			return readWindowsFileSecurity(parent)
+		},
+		createStage: func(parent *os.File) (*os.File, error) {
+			return createWindowsReplacementStage(parent, user)
+		},
+		verifyStage: func(stage *os.File) error {
+			return verifyWindowsStagingDACL(stage, user)
+		},
+		syncStage:    (*os.File).Sync,
+		discardStage: discardWindowsStage,
+		withTarget: func(parent *os.File, publish func() error) error {
+			return withWindowsReplacementTarget(parent, name, user, original, publish)
+		},
+		publish: func(stage, parent *os.File) error {
+			return publishWindowsStage(stage, parent, name)
+		},
+	}
+}
+
+func openWindowsReplacementParent(root *os.Root) (*os.File, error) {
+	original, err := root.Stat(".")
 	if err != nil {
+		return nil, err
+	}
+	path, err := filepath.Abs(root.Name())
+	if err != nil {
+		return nil, err
+	}
+	// Extended-length paths also preserve the name used for the no-follow open.
+	if !strings.HasPrefix(path, `\\?\`) {
+		if strings.HasPrefix(path, `\\`) {
+			path = `\\?\UNC\` + path[2:]
+		} else {
+			path = `\\?\` + path
+		}
+	}
+	path16, err := windows.UTF16PtrFromString(path)
+	if err != nil {
+		return nil, err
+	}
+	handle, err := windows.CreateFile(path16, windows.READ_CONTROL|windows.FILE_TRAVERSE|windows.FILE_READ_ATTRIBUTES,
+		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE, nil, windows.OPEN_EXISTING,
+		windows.FILE_FLAG_OPEN_REPARSE_POINT|windows.FILE_FLAG_BACKUP_SEMANTICS, 0)
+	if err != nil {
+		return nil, err
+	}
+	if err := checkWindowsDirectory(handle); err != nil {
+		windows.CloseHandle(handle)
+		return nil, err
+	}
+	parent := os.NewFile(uintptr(handle), root.Name())
+	current, err := parent.Stat()
+	if err != nil {
+		parent.Close()
+		return nil, err
+	}
+	if !os.SameFile(original, current) {
+		parent.Close()
+		return nil, fmt.Errorf("directory changed during merge")
+	}
+	return parent, nil
+}
+
+func checkWindowsDirectory(handle windows.Handle) error {
+	var info windows.ByHandleFileInformation
+	if err := windows.GetFileInformationByHandle(handle, &info); err != nil {
 		return err
 	}
-	defer stage.Close()
-
-	// Creating the transacted file pins all ancestors against rename. Verify
-	// the pinned directory before opening the destination or writing data.
-	anchorHandle, err := openTransactedFile(tx, path, windows.FILE_READ_ATTRIBUTES|windows.FILE_TRAVERSE,
-		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE,
-		windows.OPEN_EXISTING, windows.FILE_FLAG_BACKUP_SEMANTICS, nil)
-	if err != nil {
-		return fmt.Errorf("verify Windows replacement directory: %w", err)
-	}
-	anchor := os.NewFile(uintptr(anchorHandle), path)
-	defer anchor.Close()
-	anchorInfo, err := anchor.Stat()
-	if err != nil {
-		return fmt.Errorf("stat Windows replacement directory: %w", err)
-	}
-	if !anchorInfo.IsDir() || !os.SameFile(dirInfo, anchorInfo) {
-		return fmt.Errorf("Windows replacement directory changed")
-	}
-	if err := verifyWindowsStagingDACL(stage); err != nil {
-		return fmt.Errorf("verify protected Windows replacement file: %w", err)
-	}
-	if _, err := stage.Write(content); err != nil {
-		return fmt.Errorf("write Windows replacement file: %w", err)
-	}
-	targetPath := filepath.Join(path, name)
-	err = replaceVerifiedWindowsFile(original, func() (*os.File, error) {
-		return openWindowsReplacementTarget(tx, targetPath)
-	}, currentWindowsUserSID, readWindowsFileDACL, func(verified *os.File) error {
-		// Close schedules deletion of this exact file in the transaction.
-		if err := verified.Close(); err != nil {
-			return fmt.Errorf("retire verified Windows destination: %w", err)
-		}
-		return publishWindowsStage(stage, anchor, name)
-	})
-	if err != nil {
-		return fmt.Errorf("refuse to replace destination: %w", err)
-	}
-	if err := stage.Close(); err != nil {
-		return fmt.Errorf("close Windows replacement file: %w", err)
-	}
-	if err := anchor.Close(); err != nil {
-		return fmt.Errorf("close Windows replacement directory: %w", err)
-	}
-	if ok, _, err := commitTransaction.Call(uintptr(tx)); ok == 0 {
-		return fmt.Errorf("commit Windows file replacement: %w", err)
+	if info.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY == 0 ||
+		info.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+		return fmt.Errorf("expected a directory without a reparse point")
 	}
 	return nil
 }
 
-func beginWindowsFileTransaction() (windows.Handle, error) {
-	if err := createTransaction.Find(); err != nil {
-		return windows.InvalidHandle, fmt.Errorf("load Windows file transaction support: %w", err)
-	}
-	if err := commitTransaction.Find(); err != nil {
-		return windows.InvalidHandle, fmt.Errorf("load Windows file transaction support: %w", err)
-	}
-	handle, _, callErr := createTransaction.Call(0, 0, 0, 0, 0, 0, 0)
-	tx := windows.Handle(handle)
-	if tx == windows.InvalidHandle {
-		return tx, fmt.Errorf("begin Windows file replacement transaction: %w", callErr)
-	}
-	return tx, nil
+func createWindowsReplacementStage(parent *os.File, user string) (*os.File, error) {
+	name := ".invariantmcp-" + rand.Text()
+	dir := windows.Handle(parent.Fd())
+	return createWindowsPrivateFile(func() (string, error) { return user, nil }, windows.SecurityDescriptorFromString,
+		func() (bool, error) { return windowsVolumeSupportsACLs(dir) },
+		func(sd *windows.SECURITY_DESCRIPTOR) (*os.File, error) {
+			security := windows.SecurityAttributes{SecurityDescriptor: sd}
+			security.Length = uint32(unsafe.Sizeof(security))
+			handle, err := openWindowsRelativeHandle(dir, name, windows.GENERIC_WRITE|windows.READ_CONTROL|windows.DELETE,
+				0, windows.FILE_CREATE, &security)
+			if err != nil {
+				return nil, err
+			}
+			return os.NewFile(uintptr(handle), name), nil
+		})
 }
 
-func openWindowsReplacementTarget(tx windows.Handle, path string) (*os.File, error) {
-	// Open as a transacted writer to exclude outside changes to the file
-	// during the check and publish. Share flags alone do not exclude
-	// metadata-only access such as WRITE_DAC.
-	handle, err := openTransactedFile(tx, path, windows.GENERIC_READ|windows.GENERIC_WRITE|windows.DELETE,
-		0, windows.OPEN_EXISTING, windows.FILE_FLAG_DELETE_ON_CLOSE, nil)
-	if err != nil {
-		return nil, err
-	}
-	return regularWindowsFile(handle, path)
-}
-
-func windowsVolumePath(dir windows.Handle) (string, error) {
-	const volumeNameGUID = 1
-	buffer := make([]uint16, 256)
-	for {
-		length, err := windows.GetFinalPathNameByHandle(dir, &buffer[0], uint32(len(buffer)), volumeNameGUID)
+func withWindowsReplacementTarget(parent *os.File, name, user string, original os.FileInfo, publish func() error) error {
+	var approved string
+	err := replaceVerifiedWindowsFile(original, func() (*os.File, error) {
+		handle, err := openWindowsRelativeHandle(windows.Handle(parent.Fd()), name, windows.GENERIC_READ, 0,
+			windows.FILE_OPEN, nil)
 		if err != nil {
-			return "", err
+			return nil, err
 		}
-		if int(length) < len(buffer) {
-			return windows.UTF16ToString(buffer[:length]), nil
+		return regularWindowsFile(handle, name)
+	}, func() (string, error) { return user, nil }, func(target *os.File) (windowsDACL, error) {
+		security, err := readWindowsFileSecurity(target)
+		if err != nil {
+			return windowsDACL{}, err
 		}
-		buffer = make([]uint16, length)
+		if err := checkWindowsTargetTrust(security, user); err != nil {
+			return windowsDACL{}, err
+		}
+		approved = security.sddl
+		return security.dacl, nil
+	}, func(target *os.File) error {
+		current, err := readWindowsFileSecurity(target)
+		if err != nil {
+			return err
+		}
+		if current.sddl != approved {
+			return fmt.Errorf("destination security descriptor changed")
+		}
+		return publish()
+	})
+	if err != nil {
+		return fmt.Errorf("refuse to replace destination %q: %w", name, err)
 	}
+	return nil
 }
 
-func openTransactedFile(tx windows.Handle, path string, access, share, disposition, flags uint32, security *windows.SecurityAttributes) (windows.Handle, error) {
-	if disposition != windows.OPEN_EXISTING && (security == nil || security.SecurityDescriptor == nil) {
-		return windows.InvalidHandle, fmt.Errorf("refuse Windows file creation without a security descriptor")
-	}
-	if err := createFileTransacted.Find(); err != nil {
-		return windows.InvalidHandle, err
-	}
-	name, err := windows.UTF16PtrFromString(path)
-	if err != nil {
-		return windows.InvalidHandle, err
-	}
-	handle, _, callErr := createFileTransacted.Call(uintptr(unsafe.Pointer(name)), uintptr(access), uintptr(share),
-		uintptr(unsafe.Pointer(security)), uintptr(disposition), uintptr(flags|windows.FILE_FLAG_OPEN_REPARSE_POINT),
-		0, uintptr(tx), 0, 0)
-	if windows.Handle(handle) == windows.InvalidHandle {
-		return windows.InvalidHandle, callErr
-	}
-	return windows.Handle(handle), nil
-}
-
-func readWindowsFileDACL(file *os.File) (windowsDACL, error) {
-	sd, err := windows.GetSecurityInfo(windows.Handle(file.Fd()), windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION)
-	if err != nil {
-		return windowsDACL{}, err
-	}
-	return windowsDACLFromDescriptor(sd)
-}
-
-func verifyWindowsStagingDACL(file *os.File) error {
-	sid, err := currentWindowsUserSID()
-	if err != nil {
-		return err
-	}
+func readWindowsFileSecurity(file *os.File) (windowsFileSecurity, error) {
 	sd, err := windows.GetSecurityInfo(windows.Handle(file.Fd()), windows.SE_FILE_OBJECT,
 		windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION)
 	if err != nil {
-		return err
+		return windowsFileSecurity{}, err
 	}
 	dacl, err := windowsDACLFromDescriptor(sd)
 	if err != nil {
-		return err
+		return windowsFileSecurity{}, err
 	}
 	control, _, err := sd.Control()
 	if err != nil {
-		return err
+		return windowsFileSecurity{}, err
 	}
 	owner, _, err := sd.Owner()
 	if err != nil {
+		return windowsFileSecurity{}, err
+	}
+	sddl := sd.String()
+	if owner == nil || !owner.IsValid() || sddl == "" {
+		return windowsFileSecurity{}, fmt.Errorf("cannot snapshot the Windows security descriptor")
+	}
+	return windowsFileSecurity{owner: owner.String(), protected: control&windows.SE_DACL_PROTECTED != 0, dacl: dacl, sddl: sddl}, nil
+}
+
+func verifyWindowsStagingDACL(file *os.File, user string) error {
+	security, err := readWindowsFileSecurity(file)
+	if err != nil {
 		return err
 	}
-	expected := windowsACE{allow: true, sid: sid, mask: windowsFileAllAccess}
-	if control&windows.SE_DACL_PROTECTED == 0 || owner == nil || owner.String() != sid ||
-		len(dacl.entries) != 1 || dacl.entries[0] != expected {
+	expected := windowsACE{allow: true, sid: user, mask: windowsFileAllAccess}
+	if !security.protected || security.owner != user || len(security.dacl.entries) != 1 || security.dacl.entries[0] != expected {
 		return fmt.Errorf("expected an owner-only protected DACL")
 	}
 	return nil
 }
 
-func publishWindowsStage(stage, dir *os.File, name string) error {
+func discardWindowsStage(stage *os.File) error {
+	// FILE_DISPOSITION_INFO with DeleteFile set. Cleanup uses the creation
+	// handle so it cannot remove an unrelated entry through the staging name.
+	disposition := byte(1)
+	return windows.SetFileInformationByHandle(windows.Handle(stage.Fd()), windows.FileDispositionInfo, &disposition, 1)
+}
+
+func publishWindowsStage(stage, parent *os.File, name string) error {
 	type fileRenameInfo struct {
-		replaceIfExists uint32
-		rootDirectory   windows.Handle
-		fileNameLength  uint32
-		fileName        [256]uint16 // A Windows file name is at most 255 UTF-16 units.
+		flags          uint32
+		rootDirectory  windows.Handle
+		fileNameLength uint32
+		fileName       [256]uint16
 	}
 	utf16Name, err := windows.UTF16FromString(name)
 	if err != nil {
@@ -225,12 +212,15 @@ func publishWindowsStage(stage, dir *os.File, name string) error {
 	if len(utf16Name) > len(info.fileName) {
 		return fmt.Errorf("Windows destination name is too long")
 	}
-	info.rootDirectory = windows.Handle(dir.Fd())
+	info.flags = windows.FILE_RENAME_REPLACE_IF_EXISTS | windows.FILE_RENAME_POSIX_SEMANTICS
+	info.rootDirectory = windows.Handle(parent.Fd())
 	info.fileNameLength = uint32((len(utf16Name) - 1) * 2)
 	copy(info.fileName[:], utf16Name)
-	if err := windows.SetFileInformationByHandle(windows.Handle(stage.Fd()), windows.FileRenameInfo,
+	// An absolute-path fallback would resolve ancestor names again outside
+	// the verified parent handle.
+	if err := windows.SetFileInformationByHandle(windows.Handle(stage.Fd()), windows.FileRenameInfoEx,
 		(*byte)(unsafe.Pointer(&info)), uint32(unsafe.Sizeof(info))); err != nil {
-		return fmt.Errorf("rename Windows replacement file: %w", err)
+		return fmt.Errorf("rename Windows replacement file with FileRenameInfoEx: %w", err)
 	}
 	return nil
 }

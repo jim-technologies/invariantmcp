@@ -96,9 +96,25 @@ Your AI agent can then call `ConfigService.Convert` to translate configs between
 Config conversion is available through the local CLI and MCP over stdio.
 On POSIX, converted files are created with mode 0600. On Windows, the converter
 creates files with a protected DACL granting full access only to the current
-user's SID. It refuses replacement when it cannot establish that the existing
-DACL already gives that SID full access. The destination filesystem must
-support persistent ACLs.
+user's SID. The destination filesystem must support persistent ACLs.
+
+For replacement, the converter opens the destination directory without following
+a final-component reparse point and holds it open without delete sharing. The
+directory must have a protected DACL. The current user, SYSTEM and local
+Administrators are the only principals allowed to own the directory or have
+mutation rights there. The converter reports the directory path if this check
+fails. It also checks that the existing file already grants the user SID full
+access and that only trusted principals can control its DACL.
+
+The converter creates and flushes a protected staging file relative to the open
+directory and publishes it with a handle-relative `FileRenameInfoEx` rename.
+Replacement requires filesystem and OS support for this rename class. The
+converter holds the existing file open through the rename and checks security
+descriptors again before publishing. It trusts SYSTEM and local Administrators
+to enforce and maintain the directory's access policy. Windows share modes do
+not revoke ACL-write access on handles opened earlier. The converter refuses
+changes visible at its last descriptor check. A pre-existing untrusted ACL-write
+handle can still change policy between that check and the rename.
 
 ## Example
 
