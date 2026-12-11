@@ -20,10 +20,41 @@ func (dir *destinationDirectory) Close() error {
 	return dir.closeHandle(dir.handle)
 }
 
+func prepareDestinationDirectory(path string) error {
+	return prepareWindowsDestinationDirectory(path, windows.CloseHandle)
+}
+
+func prepareWindowsDestinationDirectory(path string, closeHandle func(windows.Handle) error) error {
+	path, err := windowsDirectoryPath(path)
+	if err != nil {
+		return err
+	}
+	return prepareDirectoryComponents(path, func(path string) (*destinationDirectory, error) {
+		return openWindowsPinnedDirectory(path, closeHandle)
+	}, func(path string) error {
+		name, err := windows.UTF16PtrFromString(path)
+		if err != nil {
+			return err
+		}
+		if err := windows.CreateDirectory(name, nil); err != nil {
+			return &os.PathError{Op: "mkdir", Path: path, Err: err}
+		}
+		return nil
+	})
+}
+
 func openDestinationDirectory(path string) (*destinationDirectory, error) {
-	path, err := filepath.Abs(path)
+	path, err := windowsDirectoryPath(path)
 	if err != nil {
 		return nil, err
+	}
+	return openWindowsPinnedDirectory(path, windows.CloseHandle)
+}
+
+func windowsDirectoryPath(path string) (string, error) {
+	path, err := filepath.Abs(path)
+	if err != nil {
+		return "", err
 	}
 	// Extended-length paths also preserve the name used for the no-follow open.
 	if !strings.HasPrefix(path, `\\?\`) {
@@ -33,7 +64,7 @@ func openDestinationDirectory(path string) (*destinationDirectory, error) {
 			path = `\\?\` + path
 		}
 	}
-	return openWindowsPinnedDirectory(path, windows.CloseHandle)
+	return path, nil
 }
 
 func lockDestination(parent *destinationDirectory) (*os.File, error) {

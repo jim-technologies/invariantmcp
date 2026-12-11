@@ -13,6 +13,10 @@ import (
 
 type destinationDirectory = os.Root
 
+func prepareDestinationDirectory(path string) error {
+	return os.MkdirAll(path, 0o700)
+}
+
 func openDestinationDirectory(path string) (*destinationDirectory, error) {
 	return os.OpenRoot(path)
 }

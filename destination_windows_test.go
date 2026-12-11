@@ -129,21 +129,25 @@ func TestConvertWindowsCloseFailures(t *testing.T) {
 			target := filepath.Join(dir, "mcp.json")
 			request := &pb.ConvertRequest{In: filepath.Join("testdata", "cursor", "mcp.json"), Out: target}
 			failure := errors.New("injected Windows close failure")
-			result, err := convert(request, func(path string) (*destinationDirectory, error) {
-				parent, err := openDestinationDirectory(path)
-				if err != nil {
-					return nil, err
-				}
-				parent.closeHandle = func(h windows.Handle) error {
-					if err := windows.CloseHandle(h); err != nil {
-						return err
+			result, err := convert(request, conversionFileOps{
+				openSource:       openSourceFile,
+				prepareDirectory: prepareDestinationDirectory,
+				openDirectory: func(path string) (*destinationDirectory, error) {
+					parent, err := openDestinationDirectory(path)
+					if err != nil {
+						return nil, err
 					}
-					if (h == parent.handle) == tt.parent {
-						return failure
+					parent.closeHandle = func(h windows.Handle) error {
+						if err := windows.CloseHandle(h); err != nil {
+							return err
+						}
+						if (h == parent.handle) == tt.parent {
+							return failure
+						}
+						return nil
 					}
-					return nil
-				}
-				return parent, nil
+					return parent, nil
+				},
 			})
 			if result != nil || !errors.Is(err, failure) ||
 				!strings.Contains(err.Error(), tt.operation) || !strings.Contains(err.Error(), "was published") {
@@ -153,6 +157,51 @@ func TestConvertWindowsCloseFailures(t *testing.T) {
 				t.Fatalf("published output is missing: %v", err)
 			}
 		})
+	}
+}
+
+func TestConvertWindowsPreparationCloseFailure(t *testing.T) {
+	dir, _ := privateWindowsTestDirectory(t)
+	component := filepath.Join(dir, "first")
+	targetDir := filepath.Join(component, "second")
+	target := filepath.Join(targetDir, "mcp.json")
+	failure := errors.New("injected Windows preparation close failure")
+	closes := 0
+	result, err := convert(&pb.ConvertRequest{In: filepath.Join("testdata", "cursor", "mcp.json"), Out: target}, conversionFileOps{
+		openSource: openSourceFile,
+		prepareDirectory: func(path string) error {
+			return prepareWindowsDestinationDirectory(path, func(h windows.Handle) error {
+				if err := windows.CloseHandle(h); err != nil {
+					return err
+				}
+				closes++
+				if closes == 2 { // The first new directory, after the existing ancestor.
+					return failure
+				}
+				return nil
+			})
+		},
+		openDirectory: func(string) (*destinationDirectory, error) {
+			t.Fatal("opened the destination for locking after the preparation close failed")
+			return nil, nil
+		},
+	})
+	if result != nil || !errors.Is(err, failure) || closes != 2 {
+		t.Fatalf("conversion = %v, %v after %d closes", result, err, closes)
+	}
+	if info, err := os.Stat(component); err != nil || !info.IsDir() {
+		t.Fatalf("first component was not created: %v, %v", info, err)
+	}
+	for _, path := range []string{targetDir, target, filepath.Join(targetDir, ".invariantmcp.lock")} {
+		if _, err := os.Lstat(path); !os.IsNotExist(err) {
+			t.Fatalf("expected %s to be absent, got %v", path, err)
+		}
+	}
+	if err := prepareDestinationDirectory(targetDir); err != nil {
+		t.Fatalf("retry directory preparation: %v", err)
+	}
+	if info, err := os.Stat(targetDir); err != nil || !info.IsDir() {
+		t.Fatalf("second component was not created on retry: %v, %v", info, err)
 	}
 }
 

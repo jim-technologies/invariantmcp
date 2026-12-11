@@ -92,7 +92,7 @@ func openWindowsPinnedDirectory(path string, closeHandle func(windows.Handle) er
 	}
 	if err := checkWindowsDirectory(handle); err != nil {
 		joinCloseError(&err, "close Windows directory", closeHandle(handle))
-		return nil, err
+		return nil, fmt.Errorf("verify Windows directory %q: %w", path, err)
 	}
 	return &destinationDirectory{handle: handle, path: path, closeHandle: closeHandle}, nil
 }

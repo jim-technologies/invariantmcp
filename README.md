@@ -106,6 +106,9 @@ owner, and DACL through that handle. The directory must have a protected DACL
 granting access only to the current user, SYSTEM, and local Administrators. One
 of those principals must own the directory. Configure the directory permissions
 before converting. The error identifies the directory when this check fails.
+When a directory is missing, preparation creates each missing component and
+verifies it through a no-reparse handle. The source and all preparation handles
+must close successfully before the converter acquires the destination lock.
 
 The converter gives each staging file its explicit, protected, current-user-only
 DACL at creation through `SECURITY_ATTRIBUTES`. It flushes the file and rechecks
@@ -156,7 +159,7 @@ try {
     }
     $env:TEMP = $scratch.FullName
     $env:TMP = $scratch.FullName
-    go test -count=1 -v -run '^(TestWindowsPrivateDescriptorRoundTrip|TestWindowsReplacementDescriptors|TestWindowsOpenRefusesCreationWithoutSecurity|TestConvertWindowsByDefault|TestConvertWindowsCloseFailures|TestWindowsDirectoryCheckCloseFailures|TestWindowsPublishRefusesACLChangedDuringMerge|TestWindowsReplacementDirectory|TestWindowsFirstWriteRequiresPrivateDirectory|TestWindowsNativeReplacement|TestRenameWindowsReplacement|TestReplaceVerifiedWindowsFile|TestReplaceInWindowsDirectory)$' .
+    go test -count=1 -v -run '^(TestWindowsPrivateDescriptorRoundTrip|TestWindowsReplacementDescriptors|TestWindowsOpenRefusesCreationWithoutSecurity|TestConvertWindowsByDefault|TestConvertWindowsCloseFailures|TestConvertSourceCloseFailure|TestConvertPreparationCloseFailure|TestConvertWindowsPreparationCloseFailure|TestWindowsConversionBansUncheckedCloseHelpers|TestWindowsDirectoryCheckCloseFailures|TestWindowsPublishRefusesACLChangedDuringMerge|TestWindowsReplacementDirectory|TestWindowsFirstWriteRequiresPrivateDirectory|TestWindowsNativeReplacement|TestRenameWindowsReplacement|TestReplaceVerifiedWindowsFile|TestReplaceInWindowsDirectory)$' .
     if ($LASTEXITCODE -ne 0) { throw 'Native NTFS tests failed' }
 } finally {
     $env:TEMP = $previousTemp
@@ -184,6 +187,8 @@ Expect `PASS` for every selected test and subtest.
   all refuse publication. Existing content remains in place and staging files
   are removed. The target identity and applicable DACL are preserved.
 - The fake rename tests verify that access and sharing errors return directly.
+  The source and directory preparation close faults abort before locking or
+  publication. A preparation retry can create the remaining directory.
   The close faults cover the conversion parent, the temporary handles used to
   check directory attributes and identity, the fallback directory pins, and
   the staging and target files. Each fault returns an error. If a rename has

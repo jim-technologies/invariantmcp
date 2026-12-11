@@ -16,10 +16,24 @@ import (
 type ConfigService struct{}
 
 func (s *ConfigService) Convert(_ context.Context, req *pb.ConvertRequest) (*pb.ConvertResponse, error) {
-	return convert(req, openDestinationDirectory)
+	return convert(req, conversionFileOps{
+		openSource:       openSourceFile,
+		prepareDirectory: prepareDestinationDirectory,
+		openDirectory:    openDestinationDirectory,
+	})
 }
 
-func convert(req *pb.ConvertRequest, openDirectory func(string) (*destinationDirectory, error)) (response *pb.ConvertResponse, err error) {
+type conversionFileOps struct {
+	openSource       func(string) (io.ReadCloser, error)
+	prepareDirectory func(string) error
+	openDirectory    func(string) (*destinationDirectory, error)
+}
+
+func openSourceFile(path string) (io.ReadCloser, error) {
+	return os.Open(path)
+}
+
+func convert(req *pb.ConvertRequest, files conversionFileOps) (response *pb.ConvertResponse, err error) {
 	inPath := expandHome(req.In)
 	outPath := expandHome(req.Out)
 
@@ -32,19 +46,25 @@ func convert(req *pb.ConvertRequest, openDirectory func(string) (*destinationDir
 		return nil, fmt.Errorf("target: %w", err)
 	}
 
-	data, err := os.ReadFile(inPath)
+	source, err := files.openSource(inPath)
 	if err != nil {
-		return nil, fmt.Errorf("read %s: %w", inPath, err)
+		return nil, fmt.Errorf("open source %s: %w", inPath, err)
+	}
+	data, err := io.ReadAll(source)
+	joinCloseError(&err, "close source", source.Close())
+	if err != nil {
+		return nil, fmt.Errorf("read source %s: %w", inPath, err)
 	}
 	cfg, err := from.Import(data)
 	if err != nil {
 		return nil, fmt.Errorf("parse %s: %w", from.ID(), err)
 	}
 
-	if err := os.MkdirAll(filepath.Dir(outPath), 0o700); err != nil {
+	directory := filepath.Dir(outPath)
+	if err := files.prepareDirectory(directory); err != nil {
 		return nil, fmt.Errorf("create dir for %s: %w", outPath, err)
 	}
-	dir, err := openDirectory(filepath.Dir(outPath))
+	dir, err := files.openDirectory(directory)
 	if err != nil {
 		return nil, fmt.Errorf("open target directory for %s: %w", outPath, err)
 	}

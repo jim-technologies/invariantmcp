@@ -22,8 +22,10 @@
   hold it open without delete sharing. Flush the protected staging file and
   recheck the directory and destination security descriptors before replacement.
   Use `FileRenameInfoEx` with a verified `MoveFileEx` fallback. Report failures
-  from closing the destination parent and temporary directory handles. Verify
-  replacement on NTFS using file identities captured from open handles.
+  from closing the source, destination parent, and temporary directory handles.
+  Verify newly created Windows directory components through no-reparse handles
+  before locking. Verify replacement on NTFS using file identities captured from
+  open handles.
 
 - Run module verification and dependency advisory checks in the audit.
 
